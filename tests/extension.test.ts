@@ -706,3 +706,57 @@ test("a held wake-up is dropped when the agent reads the task first", async () =
     await teardown(pi, dir);
   }
 });
+
+test("f8 releases each waiting bash call when calls run in parallel", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-parallel-"));
+  const pi: any = fakePi();
+  const notices: string[] = [];
+  try {
+    await setupExtension(pi, dir);
+    const ctx: any = {
+      cwd: dir,
+      ui: {
+        notify(message: string) {
+          notices.push(message);
+        },
+        setStatus() {},
+        setWidget() {},
+      },
+    };
+    const bash = pi.tools.get("bash");
+    // Pi runs tool calls in parallel by default, so two foreground waits can
+    // be live at the same time.
+    const first = bash.execute(
+      "call_1",
+      { command: "setTimeout(()=>{},6000)", timeout: 60 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const second = bash.execute(
+      "call_2",
+      { command: "setTimeout(()=>{},6000)", timeout: 60 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    const shortcut = pi.shortcuts.get("f8");
+    shortcut.handler(ctx);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    shortcut.handler(ctx);
+
+    const results: any[] = await Promise.all([first, second]);
+    for (const result of results) {
+      const text = result.content[0].text as string;
+      assert.match(text, /background task created/);
+      assert.match(text, /released by the user/);
+    }
+    assert.ok(
+      !notices.some((notice) => /No bash command is waiting/.test(notice)),
+      "both waiting calls must be reachable by f8",
+    );
+  } finally {
+    await teardown(pi, dir);
+  }
+});

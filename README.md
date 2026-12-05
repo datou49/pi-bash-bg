@@ -102,6 +102,8 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 
 `cmd.exe` 不是可用后端，也不会作为回退。没有任何支持的后端时，工具会返回明确的安装/路径错误。
 
+`C:\Windows\System32\bash.exe`（以及 `WindowsApps` 下的应用执行别名）是 WSL 启动器，不是 Git Bash：它跑的是 Linux 二进制，路径语义是 Linux 的。它仍然可用，但会被标记为 `WSL Bash`，不会伪装成 Git Bash。
+
 ### 选择后端（仅 Windows）
 
 `auto` 默认即可用；需要固定到某个后端时再选择。
@@ -136,7 +138,7 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 
 入口（创建后台任务）：
 
-- `bash {command, timeout?, background?}`（覆盖内置）：`background: true` 直接建任务；否则前台等到 `timeout ?? 5s`（秒），超时转后台返回 `background task created`，短命令保持原样同步返回。非零退出码（前台）仍抛错，与内置一致。
+- `bash {command, timeout?, background?}`（覆盖内置）：`background: true` 直接建任务；否则前台等到 `timeout ?? 5s`（秒，上限 86400），超时转后台返回 `background task created`，短命令保持原样同步返回。非零退出码（前台）仍抛错，与内置一致。
 - `bg_run {command, name?}`：显式建后台任务，立即返回 `taskId`，不受前台阈值影响。
 
 组织（查询/收尾）：`bg_status {taskId?}`、`bg_logs {taskId, maxBytes?}`、`bg_kill {taskId}`、`bg_join {taskId, timeoutSeconds}`。`bg_join` 的等待上限是强制的：`timeoutSeconds` 必填，服务端钳制在 1~3600 秒；等待超时返回 `still running`，不会杀任务。
@@ -145,11 +147,11 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 
 - 中止 `bash` 的前台等待（ESC/signal）会杀掉任务树、不泄漏，并抛出 `Command aborted`。
 - 中止 `bg_join` 只停止等待，任务继续运行，之后仍可用 `bg_status` / `bg_kill`。
-- **不想等但又不想杀**：前台等待中按 `f8`，等待立即释放并返回 `background task created`，命令继续跑，之后照常用 `bg_join` / 唤起取回结果。
+- **不想等但又不想杀**：前台等待中按 `f8`，等待立即释放并返回 `background task created`，命令继续跑，之后照常用 `bg_join` / 唤起取回结果。多个前台等待并发时，`f8` 每次释放其中最新的一条。
 
 > 为什么是快捷键而不是鼠标按钮：常规模式下终端拥有 scrollback，组件收不到点击事件（只有 fullscreen 模式才路由鼠标）。所以交互一律留键盘路径，bash 命令行下会显示 `⌨ f8 → background` 提示。
 
-输出落盘：系统临时目录下的 `pi-bash-bg/<id>.log`（Linux 通常 `/tmp/pi-bash-bg`，Windows 为 `%TEMP%\pi-bash-bg`），`bg_logs` 默认返回最后 20KB（按 UTF-8 字节截断，不切断字符）。子进程环境默认带 `PYTHONUNBUFFERED=1`（外层显式设置优先）。同时保留核心 shell 语义：PATH 前置 Pi bin 目录，并在有会话上下文时注入 `PI_SESSION_ID`、`PI_SESSION_FILE`、`PI_PROVIDER`、`PI_MODEL`、`PI_REASONING_LEVEL`。
+输出落盘：系统临时目录下的 `pi-bash-bg/<id>.log`（Linux 通常 `/tmp/pi-bash-bg`，Windows 为 `%TEMP%\pi-bash-bg`），`bg_logs` 默认返回最后 20KB（按 UTF-8 字节截断，不切断字符），只读取文件尾部，不把整个日志读进内存。前台结果被截断时会附上 `[Showing the last 20KB of output. Full log: <path>]`，不会静默丢失开头。日志写盘失败（临时目录被清理、磁盘满、文件被占用）只会让日志降级为 `(log unavailable: …)`，不影响命令本身，也不会让进程崩掉。子进程环境默认带 `PYTHONUNBUFFERED=1`（外层显式设置优先）。同时保留核心 shell 语义：PATH 前置 Pi bin 目录，并在有会话上下文时注入 `PI_SESSION_ID`、`PI_SESSION_FILE`、`PI_PROVIDER`、`PI_MODEL`、`PI_REASONING_LEVEL`。
 
 ### 会话边界
 
@@ -157,6 +159,7 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 
 - `session_shutdown` 时运行中的任务会被终止，因此自动唤起只在 Pi 进程存活期间生效（结束一轮对话可以，退出 Pi 不行）。
 - 任务表在内存中，重启后 `bg_status` 不再认识旧的 `taskId`；日志文件仍留在临时目录。
+- 已结束的任务保留 30 分钟或最近 200 个（先到者为准），超出后连同日志文件一起回收；启动时还会清理 24 小时前的孤儿日志。
 
 ## 完成回调（自动唤起）
 
@@ -165,9 +168,9 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 行为约定：
 
 - 只对“转后台时仍在运行”的任务挂回调；5 秒内就跑完的命令照旧同步返回，不会多一条消息。
-- **一批任务合并成一条消息。** 任务 settle 后先进队列，等注册表里没有其他 running 任务了才一次性发出（同批多任务 = 一次打断，而不是 N 次），每条带状态汇总 + 各自日志末尾。
+- **一批任务合并成一条消息。** 任务 settle 后先进队列，等注册表里没有其他 running 任务了才一次性发出（同批多任务 = 一次打断，而不是 N 次），每条带状态汇总 + 各自日志末尾。会话空闲时立刻发出；仍在跑一轮对话时以 `followUp` 排队，`agent_settled` 后立即冲刷。
 - 长命任务不会扣住已完成的兄弟：等待上限由 `PI_BASH_BG_WAKE_BATCH_MS` 控制（默认 15s），超过就把手上已有的结果先发出去。
-- 已经拿到终态结果的任务不再唤起：`bg_join` 等到了终态、或 `bg_logs` / `bg_status` 看到 `done`/`failed`/`killed` 之后，回调自动作废。`bg_join` 返回 `still running`（等待超时）不算看到结果，后续完成时仍会唤起。
+- 已经拿到终态结果的任务不再唤起：`bg_join` 等到了终态、或 `bg_logs` / `bg_status {taskId}` 看到 `done`/`failed`/`killed` 之后，回调自动作废。`bg_join` 返回 `still running`（等待超时）不算看到结果，后续完成时仍会唤起。注意 `bg_status` 的**列表形式**（不传 `taskId`）只报状态、不带日志，不会取消唤起。
 - `bg_kill` 视为已处理，不唤起。
 - 一轮对话还在进行时同样安全：消息以 `followUp` 投递，不会插进正在执行的工具调用中间。
 
@@ -202,6 +205,7 @@ pi-bash-bg/
 | --- | --- |
 | Linux + 系统 Bash | 支持；固定 `auto`，无 `/bash-select` |
 | Windows + PowerShell 7 / Git Bash / Windows PowerShell 5.1 | 支持；`auto` 默认可用，`/bash-select` 可覆盖 |
+| Windows + WSL 的 `bash.exe` | 可用但标记为 `WSL Bash`；路径与命令语义是 Linux 的 |
 | `cmd.exe` | 不支持，不作为回退 |
 | 会话结束 | 运行中任务被终止，任务表不跨会话 |
 | 等待超时 | 不杀任务，也不表示任务成功 |

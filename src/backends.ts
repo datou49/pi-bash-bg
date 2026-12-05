@@ -119,6 +119,19 @@ function isAbsoluteShellPath(shellPath: string): boolean {
   return isAbsolute(shellPath) || win32.isAbsolute(shellPath);
 }
 
+/**
+ * `C:\Windows\System32\bash.exe` is the WSL launcher, not a Git Bash: it runs
+ * Linux binaries, so Windows paths and drive letters do not mean the same
+ * thing there. It stays usable, but it must not be labelled "Git Bash".
+ */
+export function isWslBashPath(shellPath: string): boolean {
+  const normalized = shellPath.replaceAll("/", "\\").toLowerCase();
+  return (
+    /\\windows\\(?:system32|sysnative)\\bash\.exe$/.test(normalized) ||
+    /\\windowsapps\\bash\.exe$/.test(normalized)
+  );
+}
+
 function isFile(shellPath: string): boolean {
   if (!existsSync(shellPath)) return false;
   try {
@@ -197,13 +210,31 @@ function isBashVersion(version: string | undefined): boolean {
   return Boolean(version && /\b(?:GNU )?bash\b/i.test(version));
 }
 
+/**
+ * Discovery probes the same executable more than once (once to classify it,
+ * once to build the candidate). Spawning PowerShell twice per scan costs up to
+ * a couple of seconds on Windows, so remember the answers for this scan.
+ */
+function memoizeProbe(probe: typeof probeVersion): typeof probeVersion {
+  const cache = new Map<string, string | undefined>();
+  return (shellPath, args) => {
+    const key = `${shellPath}\u0000${args.join("\u0000")}`;
+    if (!cache.has(key)) cache.set(key, probe(shellPath, args));
+    return cache.get(key);
+  };
+}
+
 function bashCandidate(
   id: "bash" | "gitbash" | "custom",
   shellPath: string,
   probe: typeof probeVersion = probeVersion,
 ): BackendCandidate {
   const config = getBashConfig(shellPath);
-  const name = id === "gitbash" ? "Git Bash" : "Bash";
+  const name = isWslBashPath(shellPath)
+    ? "WSL Bash"
+    : id === "gitbash"
+      ? "Git Bash"
+      : "Bash";
 
   const version = probe(shellPath, ["--version"]);
   return {
@@ -306,7 +337,7 @@ export function discoverBackends(
   options: BackendDiscoveryOptions = {},
 ): BackendCandidate[] {
   const locate = options.findOnPath ?? findOnPath;
-  const probe = options.probeVersion ?? probeVersion;
+  const probe = memoizeProbe(options.probeVersion ?? probeVersion);
   if (!isWindowsPlatform()) return discoverPosixBash(locate, probe);
 
   const candidates: BackendCandidate[] = [];

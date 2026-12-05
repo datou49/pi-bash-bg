@@ -235,3 +235,66 @@ test("bg_logs caps output by UTF-8 bytes without splitting characters", async ()
     }
   });
 });
+
+test("a broken log stream degrades the log instead of crashing Pi", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-nolog-"));
+  // Point the registry at a directory that does not exist: createWriteStream
+  // emits 'error' asynchronously, which used to be an uncaught exception that
+  // took the whole process down.
+  const registry = createTaskRegistry({
+    dir: join(dir, "missing"),
+    executor: nodeExecutor,
+  });
+  try {
+    const task = await registry.start("console.log('hello')", { cwd: dir });
+    const settled = await registry.waitFor(task.id, 10_000);
+    assert.equal(settled.status, "done");
+    assert.equal(settled.exitCode, 0);
+
+    let logs = "";
+    for (let i = 0; i < 40; i++) {
+      logs = await registry.logs(task.id);
+      if (/log unavailable/.test(logs)) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.match(logs, /log unavailable/);
+  } finally {
+    registry.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("bg_logs reads the tail of a large log", async () => {
+  await withRegistry(async (dir) => {
+    const registry = createTestRegistry(dir);
+    try {
+      const task = await registry.start(
+        "console.log('x'.repeat(400000) + 'END')",
+        { cwd: dir, name: "big" },
+      );
+      await registry.waitFor(task.id, 20_000);
+      const tail = await registry.logs(task.id, 1000);
+      assert.ok(Buffer.byteLength(tail, "utf8") <= 1000);
+      assert.match(tail, /END\n$/);
+    } finally {
+      registry.dispose();
+    }
+  });
+});
+
+test("a truncated foreground result names the full log file", async () => {
+  await withRegistry(async (dir) => {
+    const registry = createTestRegistry(dir);
+    try {
+      const result = await runBash(
+        registry,
+        "console.log('x'.repeat(40000))",
+        { cwd: dir, thresholdMs: 10_000 },
+      );
+      assert.equal(result.background, false);
+      assert.match(result.text, /\[Showing the last \d+KB of output\. Full log: .*\.log\]/);
+    } finally {
+      registry.dispose();
+    }
+  });
+});

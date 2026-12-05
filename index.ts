@@ -54,6 +54,10 @@ function thresholdMs(): number {
 
 const DEFAULT_WAKE_BATCH_MS = 15_000;
 
+// A foreground wait longer than a day is a mistake, not a budget. Kept in the
+// same spirit as the built-in bash tool, which rejects absurd timeouts too.
+const MAX_FOREGROUND_TIMEOUT_SECONDS = 86_400;
+
 // Upper bound on how long a settled task waits for its siblings before the
 // wake-up message goes out on its own.
 function wakeBatchMs(): number {
@@ -70,7 +74,7 @@ const bashSchema = Type.Object({
   timeout: Type.Optional(
     Type.Number({
       description:
-        "Foreground wait budget in seconds before auto-converting to a background task (default ~5s)",
+        "Foreground wait budget in seconds before auto-converting to a background task (default ~5s, maximum 86400)",
     }),
   ),
   background: Type.Optional(
@@ -278,6 +282,8 @@ export function createExtension(
 
   // Remember that the agent already saw this task's terminal result, so the
   // wake-up hook stays quiet instead of repeating what the transcript holds.
+  // Only a pending wake needs suppressing: recording every settled task would
+  // grow this set for the whole life of the session.
   function observeIfSettled(idOrPrefix: string | undefined): void {
     if (!idOrPrefix) return;
     let task: BgTaskSnapshot;
@@ -287,8 +293,9 @@ export function createExtension(
       return;
     }
     if (task.status === "running") return;
-    wakeObserved.add(task.id);
+    if (!wakeArmed.has(task.id) && !wakeQueue.has(task.id)) return;
     wakeArmed.delete(task.id);
+    wakeObserved.add(task.id);
   }
 
   function armWake(taskId: string | undefined): void {
@@ -440,6 +447,17 @@ export function createExtension(
       "",
       "这些任务是在后台跑完后自动唤起的，请基于上面的结果继续（不必再 bg_status 轮询）。",
     );
+    // A batch can be held until the session is idle: say so when the results
+    // are already old, instead of implying they are fresh.
+    const settledAt = Math.max(
+      ...tasks.map((task) => task.endedAt ?? Date.now()),
+    );
+    const lagMs = Date.now() - settledAt;
+    if (lagMs > 60_000) {
+      parts.push(
+        `（这些任务已在 ${Math.round(lagMs / 60_000)} 分钟前结束，结果可能已滞后）`,
+      );
+    }
     sendWakeMessage(parts.join("\n"));
   }
 
@@ -481,9 +499,28 @@ export function createExtension(
   let uiTimer: NodeJS.Timeout | undefined;
   let uiShown = false;
 
-  // The bash call currently waiting in the foreground, if any. A shortcut can
-  // release that wait and let the command continue in the background.
-  let foregroundTaskId: string | undefined;
+  // The bash call currently waiting in the foreground, keyed by tool call id.
+  // Tool calls run in parallel, so a single slot would let two waiting calls
+  // clobber each other and leave f8 pointing at the wrong task.
+  const foregroundTasks = new Map<string, string>();
+
+  // Newest waiting call last: Map keeps insertion order, and a call that has
+  // already settled (or been released) must not win.
+  function lastWaitingForegroundTask():
+    | { callId: string; taskId: string }
+    | undefined {
+    const reg = getRegistry();
+    let found: { callId: string; taskId: string } | undefined;
+    for (const [callId, taskId] of foregroundTasks) {
+      try {
+        if (reg.get(taskId).status !== "running") continue;
+      } catch {
+        continue;
+      }
+      found = { callId, taskId };
+    }
+    return found;
+  }
 
   function captureUiCtx(ctx: any): void {
     if (ctx?.ui) uiCtx = ctx;
@@ -561,11 +598,18 @@ export function createExtension(
         "Aborting the bash foreground wait (ESC) kills the process tree; aborting bg_join only stops waiting and leaves the task running.",
       ],
       parameters: bashSchema,
-      async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      async execute(toolCallId, params, signal, onUpdate, ctx) {
         captureUiCtx(ctx);
         const current = ensureBackend(ctx);
         const reg = getRegistry();
         const cwd = ctx?.cwd ?? process.cwd();
+        if (typeof params.timeout === "number" && Number.isFinite(params.timeout)) {
+          if (params.timeout > MAX_FOREGROUND_TIMEOUT_SECONDS) {
+            throw new Error(
+              `Invalid timeout: maximum is ${MAX_FOREGROUND_TIMEOUT_SECONDS} seconds`,
+            );
+          }
+        }
         const limitMs =
           typeof params.timeout === "number" &&
           Number.isFinite(params.timeout) &&
@@ -581,7 +625,7 @@ export function createExtension(
             executor: createBackendExecutor(current.candidate!),
             env: createExecutionEnv(ctx as ExecutionContextLike),
             onTaskStarted: (taskId) => {
-              foregroundTaskId = taskId;
+              foregroundTasks.set(toolCallId, taskId);
             },
             onUpdate: onUpdate
               ? (update) => onUpdate(update as any)
@@ -599,13 +643,8 @@ export function createExtension(
             );
           }
           return textResult(output);
-        } catch (err) {
-          if (err instanceof Error && err.message === "Command aborted") {
-            throw new Error("Command aborted");
-          }
-          throw err;
         } finally {
-          foregroundTaskId = undefined;
+          foregroundTasks.delete(toolCallId);
         }
       },
     });
@@ -704,6 +743,19 @@ export function createExtension(
     refreshUi();
   });
 
+  // Flush a held wake-up as soon as the run settles instead of waiting for the
+  // idle poll to notice; the poll stays as the fallback for hosts that never
+  // emit agent_settled.
+  pi.on("agent_settled", () => {
+    if (wakeQueue.size === 0 || shuttingDown) return;
+    // Drop the idle poll so the batch goes out now, not up to a second later.
+    if (wakeFlushTimer) {
+      clearTimeout(wakeFlushTimer);
+      wakeFlushTimer = undefined;
+    }
+    scheduleFlush();
+  });
+
   // Keyboard affordance for "stop waiting on this command": the row for a
   // foreground bash call shows the hint, and one keypress releases the wait.
   // A mouse button is not an option: in regular mode the terminal owns the
@@ -714,8 +766,8 @@ export function createExtension(
     pi.registerShortcut("f8", {
       description: "Move the waiting bash command to the background",
       handler: (ctx: any) => {
-        const taskId = foregroundTaskId;
-        if (!taskId) {
+        const waiting = lastWaitingForegroundTask();
+        if (!waiting) {
           ctx?.ui?.notify?.(
             "No bash command is waiting in the foreground.",
             "info",
@@ -723,9 +775,10 @@ export function createExtension(
           return;
         }
         try {
-          getRegistry().detach(taskId);
+          getRegistry().detach(waiting.taskId);
+          foregroundTasks.delete(waiting.callId);
           ctx?.ui?.notify?.(
-            `bash ${taskId} keeps running in the background`,
+            `bash ${waiting.taskId} keeps running in the background`,
             "info",
           );
         } catch (error) {
@@ -895,8 +948,6 @@ export function createExtension(
   }
 
   const initial = syncActive();
-  active = initial;
-  activeKey = backendKey(initial);
   registerBashTool(initial.candidate, initial.error, initial.state.warning);
   initialized = true;
 

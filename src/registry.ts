@@ -1,5 +1,11 @@
-import { createWriteStream, type WriteStream } from "node:fs";
-import { readFile } from "node:fs/promises";
+import {
+  createWriteStream,
+  readdirSync,
+  statSync,
+  unlinkSync,
+  type WriteStream,
+} from "node:fs";
+import { open } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import type { BackendExecutor, ExecutionResult } from "./operations.ts";
@@ -52,6 +58,9 @@ interface Internal {
   snapshot: BgTaskSnapshot;
   controller: AbortController;
   stream: WriteStream | undefined;
+  /** Set once a log write failed; the log becomes best effort from then on. */
+  streamBroken: boolean;
+  logError?: string;
   killed: boolean;
   done: Promise<BgTaskSnapshot>;
   resolveDone: (t: BgTaskSnapshot) => void;
@@ -60,6 +69,14 @@ interface Internal {
 }
 
 export const DEFAULT_LOGS_MAX_BYTES = 20_000;
+
+/** How long a finished task stays addressable by bg_status/bg_logs. */
+const DEFAULT_RETAIN_SETTLED_MS = 30 * 60_000;
+/** Upper bound on finished tasks kept in memory. */
+const DEFAULT_MAX_SETTLED = 200;
+/** Orphaned log files older than this are removed when a registry starts. */
+const LOG_PRUNE_AGE_MS = 24 * 60 * 60_000;
+const LOG_FILE_PATTERN = /^[0-9a-f]{8}\.log$/;
 
 export function formatCreated(
   task: Pick<BgTaskSnapshot, "id" | "name">,
@@ -72,11 +89,43 @@ export function formatCreated(
   ].join("\n");
 }
 
-export function createTaskRegistry(opts: {
+export interface TaskRegistryOptions {
   dir: string;
   executor?: BackendExecutor;
-}): TaskRegistry {
+  /** Keep finished tasks at least this long (default 30 minutes). */
+  retainSettledMs?: number;
+  /** Keep at most this many finished tasks (default 200). */
+  maxSettled?: number;
+}
+
+/**
+ * Log files are named after the task id, so a file whose task is gone can never
+ * be read again: prune the ones left behind by previous Pi runs.
+ */
+function pruneOrphanLogs(dir: string): void {
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - LOG_PRUNE_AGE_MS;
+  for (const name of entries) {
+    if (!LOG_FILE_PATTERN.test(name)) continue;
+    const path = join(dir, name);
+    try {
+      if (statSync(path).mtimeMs < cutoff) unlinkSync(path);
+    } catch {
+      // A file that vanished or is locked is not worth reporting.
+    }
+  }
+}
+
+export function createTaskRegistry(opts: TaskRegistryOptions): TaskRegistry {
   const tasks = new Map<string, Internal>();
+  const retainSettledMs = opts.retainSettledMs ?? DEFAULT_RETAIN_SETTLED_MS;
+  const maxSettled = opts.maxSettled ?? DEFAULT_MAX_SETTLED;
+  pruneOrphanLogs(opts.dir);
 
   function snapshotOf(t: Internal): BgTaskSnapshot {
     return { ...t.snapshot };
@@ -104,10 +153,34 @@ export function createTaskRegistry(opts: {
     if (t.snapshot.status !== "running") return;
     t.snapshot = { ...t.snapshot, status, exitCode, endedAt: Date.now() };
     const settledSnapshot = { ...t.snapshot };
-    if (t.stream) {
+    if (t.stream && !t.streamBroken) {
       t.stream.end(() => t.resolveDone(settledSnapshot));
     } else {
+      // A broken stream never calls back; settle without waiting for it.
       t.resolveDone(settledSnapshot);
+    }
+  }
+
+  /**
+   * Drop finished tasks that outlived their retention window or overflow the
+   * cap, together with their log files. Without this the task table and the
+   * temp directory grow for the whole life of the Pi process.
+   */
+  function sweep(): void {
+    const now = Date.now();
+    const finished = [...tasks.values()]
+      .filter((t) => t.snapshot.status !== "running")
+      .sort((a, b) => (a.snapshot.endedAt ?? 0) - (b.snapshot.endedAt ?? 0));
+    const overflow = Math.max(0, finished.length - maxSettled);
+    for (const [index, task] of finished.entries()) {
+      const expired = now - (task.snapshot.endedAt ?? now) > retainSettledMs;
+      if (!expired && index >= overflow) continue;
+      tasks.delete(task.snapshot.id);
+      try {
+        unlinkSync(task.snapshot.outputPath);
+      } catch {
+        // Already gone; nothing to clean up.
+      }
     }
   }
 
@@ -147,6 +220,7 @@ export function createTaskRegistry(opts: {
       },
       controller: new AbortController(),
       stream,
+      streamBroken: false,
       killed: false,
       done,
       resolveDone,
@@ -155,9 +229,27 @@ export function createTaskRegistry(opts: {
     };
     tasks.set(id, internal);
 
+    // Writing the log can fail (temp directory swept, disk full, file locked on
+    // Windows). Without a listener Node raises an uncaught 'error' event and
+    // takes the whole Pi process down, so the log degrades to best effort and
+    // the task itself keeps running.
+    stream.on("error", (error: unknown) => {
+      internal.streamBroken = true;
+      internal.logError =
+        error instanceof Error ? error.message : String(error);
+    });
+    const writeLog = (data: string | Buffer) => {
+      if (internal.streamBroken) return;
+      try {
+        stream.write(data);
+      } catch {
+        internal.streamBroken = true;
+      }
+    };
+
     const executor = startOpts.executor ?? opts.executor;
     if (!executor) {
-      stream.write("\n[execution error: no backend executor configured]\n");
+      writeLog("\n[execution error: no backend executor configured]\n");
       settle(internal, "failed", null);
       return snapshotOf(internal);
     }
@@ -166,14 +258,14 @@ export function createTaskRegistry(opts: {
     try {
       execution = executor.exec(command, startOpts.cwd, {
         onData: (data) => {
-          stream.write(data);
+          writeLog(data);
           startOpts.onData?.(data);
         },
         signal: internal.controller.signal,
         env: startOpts.env,
       });
     } catch (error) {
-      stream.write(
+      writeLog(
         `\n[spawn error: ${error instanceof Error ? error.message : String(error)}]\n`,
       );
       settle(internal, "failed", null);
@@ -187,11 +279,12 @@ export function createTaskRegistry(opts: {
           settle(internal, "killed", null);
           return;
         }
-        stream.write(
+        writeLog(
           `\n[spawn error: ${error instanceof Error ? error.message : String(error)}]\n`,
         );
         settle(internal, "failed", null);
       });
+    sweep();
     return snapshotOf(internal);
   }
 
@@ -210,20 +303,36 @@ export function createTaskRegistry(opts: {
     maxBytes = DEFAULT_LOGS_MAX_BYTES,
   ): Promise<string> {
     const t = resolve(idOrPrefix);
-    let content: string;
+    const path = t.snapshot.outputPath;
+    let handle: Awaited<ReturnType<typeof open>>;
     try {
-      content = await readFile(t.snapshot.outputPath, "utf8");
+      handle = await open(path, "r");
     } catch {
-      return "";
+      return t.logError ? `(log unavailable: ${t.logError})` : "";
     }
-    const bytes = Buffer.byteLength(content, "utf8");
-    if (bytes <= maxBytes) return content;
-    // Slice by UTF-8 bytes, then drop a partial leading sequence so the tail
-    // does not start with a replacement character.
-    const tail = Buffer.from(content, "utf8").subarray(bytes - maxBytes);
-    let start = 0;
-    while (start < tail.length && (tail[start] & 0xc0) === 0x80) start++;
-    return tail.subarray(start).toString("utf8");
+    try {
+      const { size } = await handle.stat();
+      if (size === 0) {
+        return t.logError ? `(log unavailable: ${t.logError})` : "";
+      }
+      // Read only the tail: a runaway command can leave a log far larger than
+      // memory would like, and bg_logs only ever shows the end of it.
+      const length = Math.min(size, Math.max(1, Math.floor(maxBytes)));
+      const start = size - length;
+      const buffer = Buffer.alloc(length);
+      const { bytesRead } = await handle.read(buffer, 0, length, start);
+      let offset = 0;
+      // Drop a partial leading sequence so the tail does not start with a
+      // replacement character.
+      if (start > 0) {
+        while (offset < bytesRead && (buffer[offset] & 0xc0) === 0x80) offset++;
+      }
+      return buffer.subarray(offset, bytesRead).toString("utf8");
+    } catch {
+      return t.logError ? `(log unavailable: ${t.logError})` : "";
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
   }
 
   async function kill(idOrPrefix: string): Promise<BgTaskSnapshot> {
@@ -231,13 +340,23 @@ export function createTaskRegistry(opts: {
     if (t.snapshot.status !== "running") return snapshotOf(t);
     t.killed = true;
     t.controller.abort();
-    // If the executor has already been reaped, settle on the next tick.
-    setTimeout(() => settle(t, "killed", null), 1000).unref?.();
+    // Wait for the executor to actually reap the process tree instead of
+    // declaring it killed on a fixed timer while it may still be writing.
+    let timer: NodeJS.Timeout | undefined;
     try {
-      await Promise.race([t.done, new Promise((r) => setTimeout(r, 3000))]);
+      await Promise.race([
+        t.done,
+        new Promise<void>((resolvePromise) => {
+          timer = setTimeout(resolvePromise, 5000);
+          timer.unref?.();
+        }),
+      ]);
     } catch {
-      // Best effort; fall through to snapshot below.
+      // Best effort; fall through to the snapshot below.
+    } finally {
+      if (timer) clearTimeout(timer);
     }
+    if (t.snapshot.status === "running") settle(t, "killed", null);
     return snapshotOf(t);
   }
 

@@ -7,6 +7,7 @@ import {
   createCustomCandidate,
   discoverBackends,
   isWindowsPlatform,
+  isWslBashPath,
   resolveBackend,
   type BackendCandidate,
 } from "../src/backends.ts";
@@ -281,3 +282,27 @@ test("custom unknown executable paths are rejected", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("the WSL launcher is recognised and not labelled as Git Bash", () => {
+  const system32 = String.raw`C:\Windows\System32\bash.exe`;
+  const sysnative = "c:/windows/sysnative/bash.exe";
+  const windowsApps = String.raw`C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe`;
+  const gitBash = String.raw`C:\Program Files\Git\bin\bash.exe`;
+  assert.equal(isWslBashPath(system32), true);
+  assert.equal(isWslBashPath(sysnative), true);
+  assert.equal(isWslBashPath(windowsApps), true);
+  assert.equal(isWslBashPath(gitBash), false);
+  assert.equal(isWslBashPath("/bin/bash"), false);
+});
+
+test(
+  "a discovered System32 bash candidate is labelled WSL Bash",
+  { skip: !windowsOnly },
+  () => {
+    const wsl = discoverBackends().find((value) => isWslBashPath(value.path));
+    if (!wsl) return; // WSL is not installed on this machine.
+    assert.match(wsl.label, /WSL Bash/);
+    assert.equal(wsl.commandTransport, "stdin");
+    assert.equal(wsl.kind, "bash");
+  },
+);

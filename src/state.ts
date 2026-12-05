@@ -1,4 +1,6 @@
 import {
+  accessSync,
+  constants,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -68,7 +70,11 @@ function usableShellFile(value: string): boolean {
     return false;
   }
   try {
-    return statSync(value).isFile();
+    if (!statSync(value).isFile()) return false;
+    // Match the discovery rules: a POSIX shell must be executable, not just
+    // present.
+    if (process.platform !== "win32") accessSync(value, constants.X_OK);
+    return true;
   } catch {
     return false;
   }
