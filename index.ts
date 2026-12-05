@@ -120,7 +120,7 @@ const bgWaitSchema = Type.Object({
 function backendSyntax(candidate: BackendCandidate | undefined): string {
   if (!candidate) return "No supported shell backend is currently available.";
   if (candidate.kind === "powershell") {
-    return `Write commands using ${candidate.label} PowerShell syntax; do not use Bash built-ins.`;
+    return `Write commands using ${candidate.label} PowerShell syntax; Bash-isms such as \`export X=1\`, \`cmd && cmd\` and \`$VAR\` do not work there.`;
   }
   return `Write commands using Bash syntax through ${candidate.label}.`;
 }
@@ -515,8 +515,11 @@ export function createExtension(
       promptSnippet: backendPromptSnippet(candidate),
       promptGuidelines: [
         backendSyntax(candidate),
-        "Commands running longer than ~5s return 'background task created' with a taskId instead of blocking; use bg_status/bg_logs/bg_kill to follow up.",
-        "When a background task finishes after the turn ended, Pi is woken up automatically with the task result; you may end the turn instead of polling with bg_join.",
+        "Leave `timeout` unset for long commands: the default ~5s foreground wait is what turns the command into a background task. A large `timeout` makes the tool block in the foreground for that long instead of backgrounding.",
+        "Commands running longer than ~5s return 'background task created' with a taskId instead of blocking; follow up with bg_status/bg_logs/bg_join/bg_kill.",
+        "When a background task finishes after the turn ended, Pi is woken up automatically with the result; end the turn instead of polling, and never sleep-poll.",
+        "Creating a background task is not success: read bg_join/bg_logs (or the wake-up message) for the exit code before reporting it as done.",
+        "Run independent commands concurrently: one bash call per command in the same tool block. The wake-up coalesces the whole batch into a single message.",
       ],
       parameters: bashSchema,
       async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -743,7 +746,7 @@ export function createExtension(
     name: "bg_run",
     label: "bg_run",
     description:
-      "Start a shell command as a background task. Returns 'background task created' with a taskId immediately; follow up with bg_status/bg_logs/bg_kill.",
+      "Start a shell command as a background task. Returns 'background task created' with a taskId immediately; follow up with bg_status/bg_logs/bg_kill. Safe to call several times in one tool block: finished tasks are coalesced into a single wake-up.",
     promptSnippet: "Run shell commands in the background",
     parameters: bgRunSchema,
     async execute(_toolCallId, params, _signal, onUpdate, ctx) {
