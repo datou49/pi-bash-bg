@@ -11,14 +11,24 @@ function fakePi() {
   const tools = new Map<string, any>();
   const handlers = new Map<string, any>();
   const messages: any[] = [];
+  const shortcuts = new Map<string, any>();
+  const renderers: any[] = [];
   return {
     tools,
     handlers,
     messages,
+    shortcuts,
+    renderers,
     registerTool(tool: any) {
       tools.set(tool.name, tool);
     },
     registerCommand() {},
+    registerShortcut(key: string, options: any) {
+      shortcuts.set(key, options);
+    },
+    registerToolRenderer(resolver: any) {
+      renderers.push(resolver);
+    },
     on(event: string, handler: any) {
       handlers.set(event, handler);
     },
@@ -482,6 +492,84 @@ test("footer status and below-editor widget track running shells", async () => {
       .execute("call_2", { taskId }, undefined, undefined, ctx);
     assert.equal(statuses.at(-1)?.[1], undefined, "status cleared when idle");
     assert.equal(widgets.at(-1)?.[1], undefined, "widget cleared when idle");
+  } finally {
+    await teardown(pi, dir);
+  }
+});
+
+test("ctrl+shift+b releases the foreground wait without killing the task", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-detach-"));
+  const pi: any = fakePi();
+  const notices: string[] = [];
+  try {
+    await setupExtension(pi, dir);
+    const ctx: any = {
+      cwd: dir,
+      ui: {
+        notify(message: string) {
+          notices.push(message);
+        },
+        setStatus() {},
+        setWidget() {},
+      },
+    };
+    const bash = pi.tools.get("bash");
+    const pending = bash.execute(
+      "call_1",
+      { command: "setTimeout(()=>console.log('detached-done'),5000)", timeout: 60 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    // Let the tool settle into its foreground wait, then press the shortcut.
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    const shortcut = pi.shortcuts.get("ctrl+shift+b");
+    assert.ok(shortcut, "ctrl+shift+b is registered");
+    shortcut.handler(ctx);
+
+    const result: any = await pending;
+    assert.match(result.content[0].text as string, /background task created/);
+    assert.match(result.content[0].text as string, /released by the user/);
+    assert.ok(notices.some((n) => /keeps running in the background/.test(n)));
+
+    const taskId = result.details.taskId as string;
+    const status: any = await pi.tools
+      .get("bg_status")
+      .execute("call_2", { taskId }, undefined, undefined, ctx);
+    assert.match(status.content[0].text as string, /status: running/);
+
+    const joined: any = await pi.tools
+      .get("bg_join")
+      .execute("call_3", { taskId, timeoutSeconds: 25 }, undefined, undefined, ctx);
+    assert.match(joined.content[0].text as string, /status: done/);
+    assert.match(joined.content[0].text as string, /detached-done/);
+  } finally {
+    await teardown(pi, dir);
+  }
+});
+
+test("the detach hint is appended to the bash row without replacing it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-detach-"));
+  const pi: any = fakePi();
+  try {
+    await setupExtension(pi, dir);
+    assert.equal(pi.renderers.length, 1);
+    const resolver = pi.renderers[0];
+    const innerLines = ["$ echo hi"];
+    const next = () => ({
+      renderCall: () => ({
+        render: () => innerLines,
+        invalidate() {},
+      }),
+    });
+    const wrapped = resolver("bash", next);
+    const component = wrapped.renderCall({ command: "echo hi" }, {}, {});
+    const lines = component.render(80);
+    assert.deepEqual(lines.slice(0, 1), innerLines);
+    assert.match(lines.at(-1), /ctrl\+shift\+b/);
+    // Other tools are untouched.
+    const fallback = next();
+    assert.equal(resolver("read", () => fallback), fallback);
   } finally {
     await teardown(pi, dir);
   }

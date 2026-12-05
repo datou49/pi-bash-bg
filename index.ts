@@ -449,6 +449,10 @@ export function createExtension(
   let uiTimer: NodeJS.Timeout | undefined;
   let uiShown = false;
 
+  // The bash call currently waiting in the foreground, if any. A shortcut can
+  // release that wait and let the command continue in the background.
+  let foregroundTaskId: string | undefined;
+
   function captureUiCtx(ctx: any): void {
     if (ctx?.ui) uiCtx = ctx;
   }
@@ -520,6 +524,7 @@ export function createExtension(
         "When a background task finishes after the turn ended, Pi is woken up automatically with the result; end the turn instead of polling, and never sleep-poll.",
         "Creating a background task is not success: read bg_join/bg_logs (or the wake-up message) for the exit code before reporting it as done.",
         "Run independent commands concurrently: one bash call per command in the same tool block. The wake-up coalesces the whole batch into a single message.",
+        "The user can press ctrl+shift+b to release a foreground wait and let the command keep running in the background; mention it when a command is expected to be slow.",
       ],
       parameters: bashSchema,
       async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -541,6 +546,9 @@ export function createExtension(
             signal: signal ?? undefined,
             executor: createBackendExecutor(current.candidate!),
             env: createExecutionEnv(ctx as ExecutionContextLike),
+            onTaskStarted: (taskId) => {
+              foregroundTaskId = taskId;
+            },
             onUpdate: onUpdate
               ? (update) => onUpdate(update as any)
               : undefined,
@@ -562,6 +570,8 @@ export function createExtension(
             throw new Error("Command aborted");
           }
           throw err;
+        } finally {
+          foregroundTaskId = undefined;
         }
       },
     });
@@ -659,6 +669,79 @@ export function createExtension(
     captureUiCtx(ctx);
     refreshUi();
   });
+
+  // Keyboard affordance for "stop waiting on this command": the row for a
+  // foreground bash call shows the hint, and one keypress releases the wait.
+  // A mouse button is not an option: in regular mode the terminal owns the
+  // scrollback, so components never receive clicks.
+  if (typeof (pi as any).registerShortcut === "function") {
+    pi.registerShortcut("ctrl+shift+b", {
+      description: "Move the waiting bash command to the background",
+      handler: (ctx: any) => {
+        const taskId = foregroundTaskId;
+        if (!taskId) {
+          ctx?.ui?.notify?.(
+            "No bash command is waiting in the foreground.",
+            "info",
+          );
+          return;
+        }
+        try {
+          getRegistry().detach(taskId);
+          ctx?.ui?.notify?.(
+            `bash ${taskId} keeps running in the background`,
+            "info",
+          );
+        } catch (error) {
+          ctx?.ui?.notify?.(
+            error instanceof Error ? error.message : String(error),
+            "error",
+          );
+        }
+        refreshUi();
+      },
+    });
+  }
+
+  // Append the detach hint to the built-in bash row without replacing its
+  // rendering. The wrapper is defensive: any renderer shape mismatch falls back
+  // to the inner component untouched.
+  if (typeof (pi as any).registerToolRenderer === "function") {
+    pi.registerToolRenderer((toolName: string, next: () => any) => {
+      if (toolName !== "bash") return next();
+      const base = next();
+      const inner = base?.renderCall;
+      if (!inner) return base;
+      return {
+        ...base,
+        renderCall(args: any, theme: any, context: any) {
+          const component = inner(args, theme, context);
+          return {
+            render(width: number) {
+              let lines: string[] = [];
+              try {
+                lines = component?.render?.(width) ?? [];
+              } catch {
+                lines = [];
+              }
+              const hint = "  ⌨ ctrl+shift+b → background";
+              return [
+                ...lines,
+                hint.length > width ? hint.slice(0, width) : hint,
+              ];
+            },
+            invalidate() {
+              try {
+                component?.invalidate?.();
+              } catch {
+                // Ignore: the hint does not depend on inner state.
+              }
+            },
+          };
+        },
+      };
+    });
+  }
 
   pi.on("session_shutdown", () => {
     shuttingDown = true;

@@ -12,6 +12,8 @@ export interface RunBashOptions {
   executor?: BackendExecutor;
   env?: NodeJS.ProcessEnv;
   onUpdate?: (update: RunBashUpdate) => void;
+  /** Called once the task exists, so the caller can offer a detach action. */
+  onTaskStarted?: (taskId: string) => void;
 }
 
 export interface RunBashUpdate {
@@ -48,6 +50,7 @@ export async function runBash(
       : undefined,
   });
   if (opts.background) {
+    opts.onTaskStarted?.(task.id);
     return {
       background: true,
       taskId: task.id,
@@ -55,6 +58,7 @@ export async function runBash(
       exitCode: null,
     };
   }
+  opts.onTaskStarted?.(task.id);
   if (opts.signal?.aborted) {
     await registry.kill(task.id);
     throw new Error("Command aborted");
@@ -67,12 +71,21 @@ export async function runBash(
       })
     : undefined;
   try {
-    const finished = abortPromise
+    const outcome = abortPromise
       ? await Promise.race([
-          registry.waitFor(task.id, thresholdMs),
+          registry.waitForeground(task.id, thresholdMs),
           abortPromise,
         ])
-      : await registry.waitFor(task.id, thresholdMs);
+      : await registry.waitForeground(task.id, thresholdMs);
+    if (outcome.detached) {
+      return {
+        background: true,
+        taskId: task.id,
+        text: `${formatCreated(task)}\n(foreground wait released by the user; the command keeps running)`,
+        exitCode: null,
+      };
+    }
+    const finished = outcome.task;
     const output = (await registry.logs(task.id)).trim();
     if (finished.status === "failed" && finished.exitCode === null) {
       throw new Error(output || "Command failed to start");

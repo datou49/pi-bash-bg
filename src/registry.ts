@@ -35,6 +35,16 @@ export interface TaskRegistry {
   waitFor(idOrPrefix: string, timeoutMs?: number): Promise<BgTaskSnapshot>;
   /** Resolve when the task settles, with no timeout. Used by wake-up hooks. */
   settled(idOrPrefix: string): Promise<BgTaskSnapshot>;
+  /**
+   * Wait for a foreground tool call, but let a user action cut the wait short
+   * without killing the process.
+   */
+  waitForeground(
+    idOrPrefix: string,
+    timeoutMs: number,
+  ): Promise<{ task: BgTaskSnapshot; detached: boolean }>;
+  /** Stop a foreground wait; the task keeps running. */
+  detach(idOrPrefix: string): BgTaskSnapshot;
   dispose(): void;
 }
 
@@ -45,6 +55,8 @@ interface Internal {
   killed: boolean;
   done: Promise<BgTaskSnapshot>;
   resolveDone: (t: BgTaskSnapshot) => void;
+  detached: Promise<void>;
+  resolveDetached: () => void;
 }
 
 export const DEFAULT_LOGS_MAX_BYTES = 20_000;
@@ -118,6 +130,10 @@ export function createTaskRegistry(opts: {
     const done = new Promise<BgTaskSnapshot>((resolvePromise) => {
       resolveDone = resolvePromise;
     });
+    let resolveDetached!: () => void;
+    const detached = new Promise<void>((resolvePromise) => {
+      resolveDetached = resolvePromise;
+    });
     const internal: Internal = {
       snapshot: {
         id,
@@ -134,6 +150,8 @@ export function createTaskRegistry(opts: {
       killed: false,
       done,
       resolveDone,
+      detached,
+      resolveDetached,
     };
     tasks.set(id, internal);
 
@@ -252,6 +270,39 @@ export function createTaskRegistry(opts: {
     return t.done;
   }
 
+  async function waitForeground(
+    idOrPrefix: string,
+    timeoutMs: number,
+  ): Promise<{ task: BgTaskSnapshot; detached: boolean }> {
+    const t = resolve(idOrPrefix);
+    if (t.snapshot.status !== "running") {
+      return { task: snapshotOf(t), detached: false };
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        t.done.then((task) => ({ task, detached: false })),
+        t.detached.then(() => ({ task: snapshotOf(t), detached: true })),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(new Error(`timed out waiting for task ${t.snapshot.id}`)),
+            timeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  function detach(idOrPrefix: string): BgTaskSnapshot {
+    const t = resolve(idOrPrefix);
+    if (t.snapshot.status !== "running") return snapshotOf(t);
+    t.resolveDetached();
+    return snapshotOf(t);
+  }
+
   function dispose(): void {
     for (const t of tasks.values()) {
       if (t.snapshot.status === "running") {
@@ -261,5 +312,16 @@ export function createTaskRegistry(opts: {
     }
   }
 
-  return { start, get, list, logs, kill, waitFor, settled, dispose };
+  return {
+    start,
+    get,
+    list,
+    logs,
+    kill,
+    waitFor,
+    settled,
+    waitForeground,
+    detach,
+    dispose,
+  };
 }
