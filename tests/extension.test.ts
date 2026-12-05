@@ -594,3 +594,49 @@ test("the detach hint is appended to the bash row without replacing it", async (
     await teardown(pi, dir);
   }
 });
+
+test("a task joined after it was queued is dropped from the batch", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-wake-"));
+  const pi: any = fakePi();
+  try {
+    await setupExtension(pi, dir);
+    const ctx: any = { cwd: dir };
+    const bash = pi.tools.get("bash");
+    const first: any = await bash.execute(
+      "call_1",
+      { command: "setTimeout(()=>console.log('queued-A'),1600)", timeout: 1 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const second: any = await bash.execute(
+      "call_2",
+      { command: "setTimeout(()=>console.log('queued-B'),3200)", timeout: 1 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    // A settles and is queued while B still runs; the agent then joins A.
+    await new Promise((resolve) => setTimeout(resolve, 2200));
+    const joined: any = await pi.tools
+      .get("bg_join")
+      .execute(
+        "call_3",
+        { taskId: first.details.taskId, timeoutSeconds: 20 },
+        undefined,
+        undefined,
+        ctx,
+      );
+    assert.match(joined.content[0].text as string, /status: done/);
+
+    await waitFor(() => pi.messages.length > 0, 12000);
+    const text = pi.messages[0].message.content as string;
+    assert.ok(
+      !text.includes(first.details.taskId),
+      "joined task must not be reported again",
+    );
+    assert.ok(text.includes(second.details.taskId), "unjoined task is reported");
+  } finally {
+    await teardown(pi, dir);
+  }
+});

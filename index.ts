@@ -331,6 +331,8 @@ export function createExtension(
   // PI_BASH_BG_WAKE_BATCH_MS as the upper bound so a long-lived task (a dev
   // server, say) cannot hold finished results hostage.
   function enqueueWake(task: BgTaskSnapshot): void {
+    // The agent may have read the terminal result between settle and here.
+    if (wakeObserved.delete(task.id)) return;
     if (wakeQueue.size === 0) wakeFirstQueuedAt = Date.now();
     wakeQueue.set(task.id, task);
     scheduleFlush();
@@ -367,7 +369,11 @@ export function createExtension(
   }
 
   async function flushWake(): Promise<void> {
-    const tasks = [...wakeQueue.values()];
+    // Re-check at send time: a bg_join can land after the task was queued but
+    // before the batch flush, and that agent already has the result.
+    const tasks = [...wakeQueue.values()].filter(
+      (task) => !wakeObserved.delete(task.id),
+    );
     wakeQueue.clear();
     wakeFirstQueuedAt = 0;
     if (tasks.length === 0 || shuttingDown) return;
@@ -1019,8 +1025,10 @@ export function createExtension(
               abortPromise,
             ])
           : await reg.waitFor(params.taskId, timeoutMs);
-        const tail = await reg.logs(params.taskId, 2000);
+        // Mark observed before any further awaits: the wake-up hook runs on its
+        // own timer and must not fire for a result the agent is about to see.
         observeIfSettled(t.id);
+        const tail = await reg.logs(params.taskId, 2000);
         refreshUi();
         return textResult(
           [
