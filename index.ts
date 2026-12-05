@@ -802,6 +802,16 @@ export function createExtension(
       const innerCall = base?.renderCall;
       const innerResult = base?.renderResult;
 
+      // The inner renderers reuse `context.lastComponent` and mutate it
+      // (`setText` / `clear`), so they must keep seeing their own component.
+      // Handing them the wrapper below makes them throw on every other frame;
+      // the host then falls back to the generic renderer and back again, which
+      // shows up as flicker and a height jump on every repaint.
+      const innerContext = (context: any, key: string) => {
+        const state: any = context?.state;
+        return { ...context, lastComponent: state ? state[key] : undefined };
+      };
+
       // `next()` is undefined when nothing else renders bash (this extension
       // registers the tool itself and defines no renderCall), so fall back to
       // drawing the command line ourselves instead of silently losing the hint.
@@ -824,45 +834,63 @@ export function createExtension(
 
       return {
         ...(base ?? {}),
-        renderCall(args: any, theme: any, context: any) {
-          const state: any = context?.state ?? {};
-          const inner = innerCall ? innerCall(args, theme, context) : undefined;
-          return {
-            render(width: number) {
-              let lines: string[] = [];
-              try {
-                lines = inner
-                  ? (inner.render?.(width) ?? [])
-                  : fallbackLines(args, theme, width);
-              } catch {
-                lines = [];
-              }
-              // `durationMs` is undefined while the call runs; the shared state
-              // flag catches hosts that report it differently.
-              const running =
-                context?.executionStarted === true &&
-                context?.durationMs === undefined &&
-                state.bashBgFinished !== true;
-              if (!running) return lines;
-              const hint = "  ⌨ f8 → background";
-              return [
-                ...lines,
-                hint.length > width ? hint.slice(0, width) : hint,
-              ];
-            },
-            invalidate() {
-              try {
-                inner?.invalidate?.();
-              } catch {
-                // Ignore: the hint does not depend on inner state.
-              }
-            },
-          };
-        },
+        ...(innerCall || !base
+          ? {
+              renderCall(args: any, theme: any, context: any) {
+                const state: any = context?.state;
+                let inner: any;
+                try {
+                  inner = innerCall(
+                    args,
+                    theme,
+                    innerContext(context, "bashBgCallComponent"),
+                  );
+                  if (state && inner) state.bashBgCallComponent = inner;
+                } catch {
+                  // Start from scratch next frame instead of throwing forever.
+                  if (state) state.bashBgCallComponent = undefined;
+                  inner = undefined;
+                }
+                return {
+                  render(width: number) {
+                    let lines: string[] = [];
+                    try {
+                      lines = inner
+                        ? (inner.render?.(width) ?? [])
+                        : fallbackLines(args, theme, width);
+                    } catch {
+                      lines = fallbackLines(args, theme, width);
+                    }
+                    // `durationMs` is undefined while the call runs; the shared
+                    // state flag catches hosts that report it differently.
+                    const running =
+                      context?.executionStarted === true &&
+                      context?.durationMs === undefined &&
+                      state?.bashBgFinished !== true;
+                    if (!running) return lines;
+                    const hint = "  ⌨ f8 → background";
+                    return [
+                      ...lines,
+                      hint.length > width ? hint.slice(0, width) : hint,
+                    ];
+                  },
+                  invalidate() {
+                    try {
+                      inner?.invalidate?.();
+                    } catch {
+                      // Ignore: the hint does not depend on inner state.
+                    }
+                  },
+                };
+              },
+            }
+          : {}),
         ...(innerResult
           ? {
               renderResult(result: any, options: any, theme: any, context: any) {
                 if (context?.state) context.state.bashBgFinished = true;
+                // The result component is returned unwrapped, so the host hands
+                // the inner renderer back its own component: pass it through.
                 return innerResult(result, options, theme, context);
               },
             }

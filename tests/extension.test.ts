@@ -760,3 +760,51 @@ test("f8 releases each waiting bash call when calls run in parallel", async () =
     await teardown(pi, dir);
   }
 });
+
+test("the renderer wrapper hands the inner renderer its own component", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-render-"));
+  const pi: any = fakePi();
+  try {
+    await setupExtension(pi, dir);
+    const resolver = pi.renderers[0];
+    // Model the built-in bash renderer: it reuses `context.lastComponent` and
+    // mutates it (`setText`), exactly like the real Text/Container components.
+    const next = () => ({
+      renderCall: (_args: any, _theme: any, context: any) => {
+        const component =
+          context.lastComponent ??
+          ({
+            text: "",
+            setText(value: string) {
+              this.text = value;
+            },
+            render() {
+              return [this.text];
+            },
+          } as any);
+        component.setText("$ echo hi");
+        return component;
+      },
+      renderResult: () => ({ render: () => ["output"], invalidate() {} }),
+    });
+    const wrapped = resolver("bash", next);
+    const state: any = {};
+    let last: any;
+    // Several frames, as the host renders the row repeatedly while a call runs.
+    for (let frame = 0; frame < 4; frame++) {
+      const context = {
+        executionStarted: true,
+        durationMs: undefined,
+        state,
+        lastComponent: last,
+      };
+      const component = wrapped.renderCall({ command: "echo hi" }, {}, context);
+      last = component;
+      const lines = component.render(80);
+      assert.match(lines[0], /echo hi/, `frame ${frame} keeps the inner rendering`);
+      assert.match(lines.at(-1), /f8/, `frame ${frame} keeps the hint`);
+    }
+  } finally {
+    await teardown(pi, dir);
+  }
+});
