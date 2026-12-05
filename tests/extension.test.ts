@@ -497,7 +497,7 @@ test("footer status and below-editor widget track running shells", async () => {
   }
 });
 
-test("ctrl+shift+b releases the foreground wait without killing the task", async () => {
+test("f8 releases the foreground wait without killing the task", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-detach-"));
   const pi: any = fakePi();
   const notices: string[] = [];
@@ -523,8 +523,8 @@ test("ctrl+shift+b releases the foreground wait without killing the task", async
     );
     // Let the tool settle into its foreground wait, then press the shortcut.
     await new Promise((resolve) => setTimeout(resolve, 700));
-    const shortcut = pi.shortcuts.get("ctrl+shift+b");
-    assert.ok(shortcut, "ctrl+shift+b is registered");
+    const shortcut = pi.shortcuts.get("f8");
+    assert.ok(shortcut, "f8 is registered");
     shortcut.handler(ctx);
 
     const result: any = await pending;
@@ -566,7 +566,10 @@ test("the detach hint is appended to the bash row without replacing it", async (
     const component = wrapped.renderCall({ command: "echo hi" }, {}, {});
     const lines = component.render(80);
     assert.deepEqual(lines.slice(0, 1), innerLines);
-    assert.match(lines.at(-1), /ctrl\+shift\+b/);
+    assert.match(lines.at(-1), /f8/);
+    // The hint is suppressed once the call is no longer in flight.
+    const settled = wrapped.renderCall({ command: "echo hi" }, {}, { isPartial: false });
+    assert.deepEqual(settled.render(80), innerLines);
     // Other tools are untouched.
     const fallback = next();
     assert.equal(resolver("read", () => fallback), fallback);

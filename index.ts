@@ -524,7 +524,7 @@ export function createExtension(
         "When a background task finishes after the turn ended, Pi is woken up automatically with the result; end the turn instead of polling, and never sleep-poll.",
         "Creating a background task is not success: read bg_join/bg_logs (or the wake-up message) for the exit code before reporting it as done.",
         "Run independent commands concurrently: one bash call per command in the same tool block. The wake-up coalesces the whole batch into a single message.",
-        "The user can press ctrl+shift+b to release a foreground wait and let the command keep running in the background; mention it when a command is expected to be slow.",
+        "The user can press f8 to release a foreground wait and let the command keep running in the background; mention it when a command is expected to be slow.",
       ],
       parameters: bashSchema,
       async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -673,9 +673,11 @@ export function createExtension(
   // Keyboard affordance for "stop waiting on this command": the row for a
   // foreground bash call shows the hint, and one keypress releases the wait.
   // A mouse button is not an option: in regular mode the terminal owns the
-  // scrollback, so components never receive clicks.
+  // scrollback, so components never receive clicks. The key is F8 because
+  // terminals do not reliably report ctrl+shift+<letter> as distinct from
+  // ctrl+<letter>.
   if (typeof (pi as any).registerShortcut === "function") {
-    pi.registerShortcut("ctrl+shift+b", {
+    pi.registerShortcut("f8", {
       description: "Move the waiting bash command to the background",
       handler: (ctx: any) => {
         const taskId = foregroundTaskId;
@@ -724,7 +726,9 @@ export function createExtension(
               } catch {
                 lines = [];
               }
-              const hint = "  ⌨ ctrl+shift+b → background";
+              // Only advertise the key while the call is still in flight.
+              if (context?.isPartial === false) return lines;
+              const hint = "  ⌨ f8 → background";
               return [
                 ...lines,
                 hint.length > width ? hint.slice(0, width) : hint,

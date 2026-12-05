@@ -47,7 +47,7 @@
 - 覆盖内置 `bash`：短命令同步返回，长命令自动转后台。
 - 后台任务完成时自动唤起新一轮对话（`bash-bg-wake`），不必轮询等结果；同批多个任务合并成一条消息。
 - 运行中的后台 shell 在页脚状态（`⚙ 2 shells`）与编辑器下方的小组件里实时可见，带 taskId、已跑秒数和命令摘要。
-- 前台等待时按 `ctrl+shift+b` 可随时把命令扔到后台，当前对话继续；bash 命令行下会提示这个按键。
+- 前台等待时按 `f8` 可随时把命令扔到后台，当前对话继续；bash 命令行下会提示这个按键。
 - 使用约定随工具注入（`promptGuidelines`）：不要给长命令传 `timeout`、并发派活、不要 `sleep` 轮询、创建任务不等于成功。因此**不依赖外部 AGENTS.md**，扩展没加载时这些约束也不会碍事。
 - 显式创建、查询、读日志、等待或终止后台任务。
 - 前台取消时清理任务树；保留 Pi 的 PATH 与会话环境变量。
@@ -145,9 +145,9 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 
 - 中止 `bash` 的前台等待（ESC/signal）会杀掉任务树、不泄漏，并抛出 `Command aborted`。
 - 中止 `bg_join` 只停止等待，任务继续运行，之后仍可用 `bg_status` / `bg_kill`。
-- **不想等但又不想杀**：前台等待中按 `ctrl+shift+b`，等待立即释放并返回 `background task created`，命令继续跑，之后照常用 `bg_join` / 唤起取回结果。
+- **不想等但又不想杀**：前台等待中按 `f8`，等待立即释放并返回 `background task created`，命令继续跑，之后照常用 `bg_join` / 唤起取回结果。
 
-> 为什么是快捷键而不是鼠标按钮：常规模式下终端拥有 scrollback，组件收不到点击事件（只有 fullscreen 模式才路由鼠标）。所以交互一律留键盘路径，bash 命令行下会显示 `⌨ ctrl+shift+b → background` 提示。
+> 为什么是快捷键而不是鼠标按钮：常规模式下终端拥有 scrollback，组件收不到点击事件（只有 fullscreen 模式才路由鼠标）。所以交互一律留键盘路径，bash 命令行下会显示 `⌨ f8 → background` 提示。
 
 输出落盘：系统临时目录下的 `pi-bash-bg/<id>.log`（Linux 通常 `/tmp/pi-bash-bg`，Windows 为 `%TEMP%\pi-bash-bg`），`bg_logs` 默认返回最后 20KB（按 UTF-8 字节截断，不切断字符）。子进程环境默认带 `PYTHONUNBUFFERED=1`（外层显式设置优先）。同时保留核心 shell 语义：PATH 前置 Pi bin 目录，并在有会话上下文时注入 `PI_SESSION_ID`、`PI_SESSION_FILE`、`PI_PROVIDER`、`PI_MODEL`、`PI_REASONING_LEVEL`。
 
