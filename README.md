@@ -46,6 +46,7 @@
 
 - 覆盖内置 `bash`：短命令同步返回，长命令自动转后台。
 - 后台任务完成时自动唤起新一轮对话（`bash-bg-wake`），不必轮询等结果；同批多个任务合并成一条消息。
+- 运行中的后台 shell 在页脚状态（`⚙ 2 shells`）与编辑器下方的小组件里实时可见，带 taskId、已跑秒数和命令摘要。
 - 显式创建、查询、读日志、等待或终止后台任务。
 - 前台取消时清理任务树；保留 Pi 的 PATH 与会话环境变量。
 - Windows：`auto` 按固定顺序解析后端，可用 `/bash-select` 覆盖并持久保存。
@@ -170,6 +171,7 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 - `PI_BASH_BG_THRESHOLD_MS`：`bash` 的前台等待毫秒数（默认 5000），不影响 `bg_run`。
 - `PI_BASH_BG_WAKE=0`：关闭完成回调（默认开启）。
 - `PI_BASH_BG_WAKE_BATCH_MS`：合并唤起的最长等待（默认 15000）。
+- 界面状态无法关闭：有任务在跑就显示，全部结束后自动清空。
 - `PI_CODING_AGENT_DIR`：Pi agent 状态目录；Windows 的扩展状态文件位于该目录下的 `pi-bash-bg.json`（Linux 不读取）。
 
 ## 项目结构

@@ -443,3 +443,46 @@ test("a long-lived task cannot hold a finished sibling hostage", async () => {
     await teardown(pi, dir);
   }
 });
+
+test("footer status and below-editor widget track running shells", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-ui-"));
+  const statuses: Array<[string, string | undefined]> = [];
+  const widgets: Array<[string, any, any]> = [];
+  const pi: any = fakePi();
+  try {
+    await setupExtension(pi, dir);
+    const ctx: any = {
+      cwd: dir,
+      ui: {
+        setStatus(key: string, value: string | undefined) {
+          statuses.push([key, value]);
+        },
+        setWidget(key: string, value: any, opts?: any) {
+          widgets.push([key, value, opts]);
+        },
+      },
+    };
+    const launched: any = await pi.tools.get("bash").execute(
+      "call_1",
+      { command: "setTimeout(()=>console.log('ui'),6000)", timeout: 1 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const taskId = launched.details.taskId as string;
+    assert.equal(statuses.at(-1)?.[1], "⚙ 1 shell");
+    const last = widgets.at(-1)!;
+    assert.equal(last[0], "bash-bg");
+    assert.equal(last[2].placement, "belowEditor");
+    assert.match((last[1] as string[]).join("\n"), /1 background shell running/);
+    assert.match((last[1] as string[]).join("\n"), new RegExp(taskId));
+
+    await pi.tools
+      .get("bg_kill")
+      .execute("call_2", { taskId }, undefined, undefined, ctx);
+    assert.equal(statuses.at(-1)?.[1], undefined, "status cleared when idle");
+    assert.equal(widgets.at(-1)?.[1], undefined, "widget cleared when idle");
+  } finally {
+    await teardown(pi, dir);
+  }
+});

@@ -318,6 +318,7 @@ export function createExtension(
     // away from a sibling that is settling right now.
     await new Promise((resolve) => setTimeout(resolve, 200));
     wakeArmed.delete(task.id);
+    refreshUi();
     if (shuttingDown) return;
     if (wakeObserved.delete(task.id)) return;
     if ((activeWaits.get(task.id) ?? 0) > 0) return;
@@ -441,6 +442,66 @@ export function createExtension(
     }
   }
 
+  // Live footer status + a widget below the editor so the user can see how many
+  // shells are still running. The ctx is captured from tool calls because the
+  // task registry callbacks do not receive one.
+  let uiCtx: any;
+  let uiTimer: NodeJS.Timeout | undefined;
+  let uiShown = false;
+
+  function captureUiCtx(ctx: any): void {
+    if (ctx?.ui) uiCtx = ctx;
+  }
+
+  function refreshUi(): void {
+    const ctx = uiCtx;
+    if (!ctx?.ui?.setStatus) return;
+    let tasks: BgTaskSnapshot[] = [];
+    try {
+      tasks = getRegistry().list();
+    } catch {
+      tasks = [];
+    }
+    const running = tasks.filter((t) => t.status === "running");
+    try {
+      if (running.length === 0) {
+        if (uiShown) {
+          ctx.ui.setStatus("bash-bg", undefined);
+          ctx.ui.setWidget("bash-bg", undefined);
+          uiShown = false;
+        }
+        if (uiTimer) {
+          clearInterval(uiTimer);
+          uiTimer = undefined;
+        }
+        return;
+      }
+      uiShown = true;
+      const now = Date.now();
+      const elapsed = (t: BgTaskSnapshot) =>
+        Math.max(0, Math.round((now - t.startedAt) / 1000));
+      ctx.ui.setStatus(
+        "bash-bg",
+        `\u2699 ${running.length} shell${running.length > 1 ? "s" : ""}`,
+      );
+      const lines = [
+        `\u2699 ${running.length} background shell${running.length > 1 ? "s" : ""} running`,
+      ];
+      for (const task of running) {
+        const name = task.name.replace(/\s+/g, " ").trim();
+        const short = name.length > 52 ? `${name.slice(0, 51)}\u2026` : name;
+        lines.push(`  ${task.id}  ${String(elapsed(task)).padStart(3)}s  ${short}`);
+      }
+      ctx.ui.setWidget("bash-bg", lines, { placement: "belowEditor" });
+      if (!uiTimer) {
+        uiTimer = setInterval(() => refreshUi(), 1000);
+        uiTimer.unref?.();
+      }
+    } catch {
+      // The UI is best effort; a render failure must not touch task state.
+    }
+  }
+
   function registerBashTool(
     candidate: BackendCandidate | undefined,
     error: string | undefined,
@@ -459,6 +520,7 @@ export function createExtension(
       ],
       parameters: bashSchema,
       async execute(_toolCallId, params, signal, onUpdate, ctx) {
+        captureUiCtx(ctx);
         const current = ensureBackend(ctx);
         const reg = getRegistry();
         const cwd = ctx?.cwd ?? process.cwd();
@@ -483,6 +545,7 @@ export function createExtension(
           const output = annotateBackendWarning(result.text, current.state.warning);
           if (result.background) {
             armWake(result.taskId);
+            refreshUi();
             return textResult(output, { taskId: result.taskId });
           }
           if (result.exitCode !== 0 && result.exitCode !== null) {
@@ -589,8 +652,26 @@ export function createExtension(
     return options;
   }
 
+  pi.on("session_start", (_event: any, ctx: any) => {
+    captureUiCtx(ctx);
+    refreshUi();
+  });
+
   pi.on("session_shutdown", () => {
     shuttingDown = true;
+    if (uiTimer) {
+      clearInterval(uiTimer);
+      uiTimer = undefined;
+    }
+    if (uiShown) {
+      try {
+        uiCtx?.ui?.setStatus?.("bash-bg", undefined);
+        uiCtx?.ui?.setWidget?.("bash-bg", undefined);
+      } catch {
+        // Ignore UI teardown failures during shutdown.
+      }
+      uiShown = false;
+    }
     wakeArmed.clear();
     wakeQueue.clear();
     if (wakeFlushTimer) {
@@ -666,6 +747,7 @@ export function createExtension(
     promptSnippet: "Run shell commands in the background",
     parameters: bgRunSchema,
     async execute(_toolCallId, params, _signal, onUpdate, ctx) {
+      captureUiCtx(ctx);
       const current = ensureBackend(ctx);
       const reg = getRegistry();
       const result = await runBash(reg, params.command, {
@@ -679,6 +761,7 @@ export function createExtension(
           : undefined,
       });
       armWake(result.taskId);
+      refreshUi();
       return textResult(
         annotateBackendWarning(result.text, current.state.warning),
         { taskId: result.taskId },
@@ -691,7 +774,8 @@ export function createExtension(
     label: "bg_status",
     description: "Show background task status. Omit taskId to list all tasks.",
     parameters: bgStatusSchema,
-    async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      captureUiCtx(ctx);
       const reg = getRegistry();
       if (params.taskId) {
         const t = reg.get(params.taskId);
@@ -722,7 +806,8 @@ export function createExtension(
     label: "bg_logs",
     description: "Read bounded output of a background task.",
     parameters: bgLogsSchema,
-    async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      captureUiCtx(ctx);
       const reg = getRegistry();
       const maxBytes =
         typeof params.maxBytes === "number" &&
@@ -745,7 +830,8 @@ export function createExtension(
     label: "bg_kill",
     description: "Stop a running background task.",
     parameters: bgKillSchema,
-    async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      captureUiCtx(ctx);
       const reg = getRegistry();
       const before = reg.get(params.taskId);
       if (before.status !== "running") {
@@ -757,6 +843,7 @@ export function createExtension(
       }
       const after = await reg.kill(params.taskId);
       observeIfSettled(after.id);
+      refreshUi();
       return textResult(`killed ${after.id}`, {
         taskId: after.id,
         status: after.status,
@@ -770,7 +857,8 @@ export function createExtension(
     description:
       "Wait for a background shell task to reach a terminal state, then show its status plus output tail.",
     parameters: bgWaitSchema,
-    async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      captureUiCtx(ctx);
       const reg = getRegistry();
       if (
         typeof params.timeoutSeconds !== "number" ||
@@ -806,6 +894,7 @@ export function createExtension(
           : await reg.waitFor(params.taskId, timeoutMs);
         const tail = await reg.logs(params.taskId, 2000);
         observeIfSettled(t.id);
+        refreshUi();
         return textResult(
           [
             `taskId: ${t.id}`,
