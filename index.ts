@@ -352,6 +352,16 @@ export function createExtension(
 
   function scheduleFlush(): void {
     if (wakeFlushTimer) return;
+    // While the agent is mid-turn it may still read these results itself, and a
+    // message sent now would be queued as a follow-up and arrive anyway. Hold
+    // the batch until the session is idle.
+    if (agentBusy()) {
+      wakeFlushTimer = setTimeout(() => {
+        wakeFlushTimer = undefined;
+        scheduleFlush();
+      }, 1000);
+      return;
+    }
     const budgetLeft = wakeBatchMs() - (Date.now() - wakeFirstQueuedAt);
     if (budgetLeft <= 0 || !siblingsRunning()) {
       // Small grace so a sibling that settles in the same instant joins the
@@ -368,6 +378,14 @@ export function createExtension(
     }, Math.min(500, budgetLeft));
   }
 
+  function agentBusy(): boolean {
+    try {
+      return uiCtx?.isIdle?.() === false;
+    } catch {
+      return false;
+    }
+  }
+
   async function flushWake(): Promise<void> {
     // Re-check at send time: a bg_join can land after the task was queued but
     // before the batch flush, and that agent already has the result.
@@ -377,6 +395,14 @@ export function createExtension(
     wakeQueue.clear();
     wakeFirstQueuedAt = 0;
     if (tasks.length === 0 || shuttingDown) return;
+    if (agentBusy()) {
+      // Lost the race against the agent reading these results itself: put them
+      // back and try again once the turn ends.
+      if (wakeQueue.size === 0) wakeFirstQueuedAt = Date.now();
+      for (const task of tasks) wakeQueue.set(task.id, task);
+      scheduleFlush();
+      return;
+    }
     const reg = getRegistry();
     const readTail = async (id: string, maxBytes: number) => {
       try {

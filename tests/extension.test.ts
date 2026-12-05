@@ -640,3 +640,69 @@ test("a task joined after it was queued is dropped from the batch", async () => 
     await teardown(pi, dir);
   }
 });
+
+test("the wake-up waits until the agent is idle", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-wake-"));
+  const pi: any = fakePi();
+  let idle = false;
+  try {
+    await setupExtension(pi, dir);
+    const ctx: any = {
+      cwd: dir,
+      isIdle: () => idle,
+      ui: { notify() {}, setStatus() {}, setWidget() {} },
+    };
+    await pi.tools.get("bash").execute(
+      "call_1",
+      { command: "setTimeout(()=>console.log('busy-done'),1600)", timeout: 1 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    // The task settles while the agent is still working: no message yet.
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    assert.deepEqual(pi.messages, [], "held while the agent is busy");
+
+    idle = true;
+    await waitFor(() => pi.messages.length > 0, 8000);
+    assert.match(pi.messages[0].message.content as string, /busy-done/);
+  } finally {
+    await teardown(pi, dir);
+  }
+});
+
+test("a held wake-up is dropped when the agent reads the task first", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-wake-"));
+  const pi: any = fakePi();
+  let idle = false;
+  try {
+    await setupExtension(pi, dir);
+    const ctx: any = {
+      cwd: dir,
+      isIdle: () => idle,
+      ui: { notify() {}, setStatus() {}, setWidget() {} },
+    };
+    const launched: any = await pi.tools.get("bash").execute(
+      "call_1",
+      { command: "setTimeout(()=>console.log('joined-while-busy'),1600)", timeout: 1 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 2200));
+    await pi.tools
+      .get("bg_join")
+      .execute(
+        "call_2",
+        { taskId: launched.details.taskId, timeoutSeconds: 20 },
+        undefined,
+        undefined,
+        ctx,
+      );
+    idle = true;
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    assert.deepEqual(pi.messages, [], "nothing to report, the agent saw it");
+  } finally {
+    await teardown(pi, dir);
+  }
+});
