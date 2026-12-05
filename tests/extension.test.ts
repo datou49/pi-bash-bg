@@ -561,15 +561,32 @@ test("the detach hint is appended to the bash row without replacing it", async (
         render: () => innerLines,
         invalidate() {},
       }),
+      renderResult: () => ({
+        render: () => ["output"],
+        invalidate() {},
+      }),
     });
     const wrapped = resolver("bash", next);
-    const component = wrapped.renderCall({ command: "echo hi" }, {}, {});
+    const runningCtx = { executionStarted: true, durationMs: undefined, state: {} };
+    const component = wrapped.renderCall({ command: "echo hi" }, {}, runningCtx);
     const lines = component.render(80);
     assert.deepEqual(lines.slice(0, 1), innerLines);
     assert.match(lines.at(-1), /f8/);
-    // The hint is suppressed once the call is no longer in flight.
-    const settled = wrapped.renderCall({ command: "echo hi" }, {}, { isPartial: false });
-    assert.deepEqual(settled.render(80), innerLines);
+
+    // Hidden once the call finished, and after the result renderer ran.
+    const doneCtx = { executionStarted: true, durationMs: 42, state: {} };
+    const doneRow = wrapped.renderCall({ command: "echo hi" }, {}, doneCtx);
+    assert.deepEqual(doneRow.render(80), innerLines);
+    wrapped.renderResult?.({}, {}, {}, doneCtx);
+    assert.equal(doneCtx.state.bashBgFinished, true);
+
+    // No inner renderer: the fallback still shows the command and the hint.
+    const bare = resolver("bash", () => undefined);
+    const bareRow = bare.renderCall({ command: "echo hi" }, {}, runningCtx);
+    const bareLines = bareRow.render(80);
+    assert.match(bareLines[0], /echo hi/);
+    assert.match(bareLines.at(-1), /f8/);
+
     // Other tools are untouched.
     const fallback = next();
     assert.equal(resolver("read", () => fallback), fallback);

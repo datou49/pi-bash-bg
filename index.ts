@@ -712,22 +712,51 @@ export function createExtension(
     pi.registerToolRenderer((toolName: string, next: () => any) => {
       if (toolName !== "bash") return next();
       const base = next();
-      const inner = base?.renderCall;
-      if (!inner) return base;
+      const innerCall = base?.renderCall;
+      const innerResult = base?.renderResult;
+
+      // `next()` is undefined when nothing else renders bash (this extension
+      // registers the tool itself and defines no renderCall), so fall back to
+      // drawing the command line ourselves instead of silently losing the hint.
+      const fallbackLines = (args: any, theme: any, width: number) => {
+        const command = String(args?.command ?? "");
+        const title = `$ ${command}`;
+        const paint = (text: string) => {
+          try {
+            return theme?.fg?.("toolTitle", text) ?? text;
+          } catch {
+            return text;
+          }
+        };
+        return [
+          title.length > width
+            ? `${paint(title.slice(0, Math.max(0, width - 1)))}…`
+            : paint(title),
+        ];
+      };
+
       return {
-        ...base,
+        ...(base ?? {}),
         renderCall(args: any, theme: any, context: any) {
-          const component = inner(args, theme, context);
+          const state: any = context?.state ?? {};
+          const inner = innerCall ? innerCall(args, theme, context) : undefined;
           return {
             render(width: number) {
               let lines: string[] = [];
               try {
-                lines = component?.render?.(width) ?? [];
+                lines = inner
+                  ? (inner.render?.(width) ?? [])
+                  : fallbackLines(args, theme, width);
               } catch {
                 lines = [];
               }
-              // Only advertise the key while the call is still in flight.
-              if (context?.isPartial === false) return lines;
+              // `durationMs` is undefined while the call runs; the shared state
+              // flag catches hosts that report it differently.
+              const running =
+                context?.executionStarted === true &&
+                context?.durationMs === undefined &&
+                state.bashBgFinished !== true;
+              if (!running) return lines;
               const hint = "  ⌨ f8 → background";
               return [
                 ...lines,
@@ -736,13 +765,21 @@ export function createExtension(
             },
             invalidate() {
               try {
-                component?.invalidate?.();
+                inner?.invalidate?.();
               } catch {
                 // Ignore: the hint does not depend on inner state.
               }
             },
           };
         },
+        ...(innerResult
+          ? {
+              renderResult(result: any, options: any, theme: any, context: any) {
+                if (context?.state) context.state.bashBgFinished = true;
+                return innerResult(result, options, theme, context);
+              },
+            }
+          : {}),
       };
     });
   }
