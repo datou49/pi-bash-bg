@@ -52,6 +52,15 @@ function thresholdMs(): number {
   return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_THRESHOLD_MS;
 }
 
+const DEFAULT_WAKE_BATCH_MS = 15_000;
+
+// Upper bound on how long a settled task waits for its siblings before the
+// wake-up message goes out on its own.
+function wakeBatchMs(): number {
+  const raw = Number(process.env.PI_BASH_BG_WAKE_BATCH_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_WAKE_BATCH_MS;
+}
+
 function textResult(text: string, details?: unknown) {
   return { content: [{ type: "text", text } as const], details };
 }
@@ -189,6 +198,9 @@ export function createExtension(
   const wakeArmed = new Set<string>();
   const wakeObserved = new Set<string>();
   const activeWaits = new Map<string, number>();
+  const wakeQueue = new Map<string, BgTaskSnapshot>();
+  let wakeFlushTimer: NodeJS.Timeout | undefined;
+  let wakeFirstQueuedAt = 0;
   let shuttingDown = false;
 
   function selectionKey(selection: BackendSelection): string {
@@ -293,10 +305,7 @@ export function createExtension(
     wakeArmed.add(current.id);
     void reg
       .settled(current.id)
-      .then((task) => {
-        if (!wakeArmed.delete(task.id)) return;
-        return maybeWake(task);
-      })
+      .then((task) => maybeWake(task))
       .catch(() => {
         wakeArmed.delete(current.id);
       });
@@ -304,36 +313,123 @@ export function createExtension(
 
   async function maybeWake(task: BgTaskSnapshot): Promise<void> {
     // Let an in-flight bg_join / bg_logs deliver the terminal result first: the
-    // agent that already sees the outcome must not be woken again.
+    // agent that already sees the outcome must not be woken again. The task
+    // stays in wakeArmed for this window so a batch flush does not split it
+    // away from a sibling that is settling right now.
     await new Promise((resolve) => setTimeout(resolve, 200));
+    wakeArmed.delete(task.id);
     if (shuttingDown) return;
     if (wakeObserved.delete(task.id)) return;
     if ((activeWaits.get(task.id) ?? 0) > 0) return;
-    await sendWake(task);
+    enqueueWake(task);
   }
 
-  async function sendWake(task: BgTaskSnapshot): Promise<void> {
-    let tail = "";
+  // Coalesce: several background tasks usually finish close together, and one
+  // turn per task would interrupt the user N times. Queue settled tasks and
+  // flush once nothing else that would wake the session is still running, with
+  // PI_BASH_BG_WAKE_BATCH_MS as the upper bound so a long-lived task (a dev
+  // server, say) cannot hold finished results hostage.
+  function enqueueWake(task: BgTaskSnapshot): void {
+    if (wakeQueue.size === 0) wakeFirstQueuedAt = Date.now();
+    wakeQueue.set(task.id, task);
+    scheduleFlush();
+  }
+
+  function siblingsRunning(): boolean {
+    // Do not consult wakeArmed here: a sibling that is still inside its own
+    // bash call has not been armed yet, and flushing then splits the batch.
     try {
-      tail = (await getRegistry().logs(task.id, 4000)).trim();
+      return getRegistry()
+        .list()
+        .some((t) => t.status === "running");
     } catch {
-      // A missing log must not suppress the wake-up itself.
+      return false;
     }
-    const seconds = Math.max(
+  }
+
+  function scheduleFlush(): void {
+    if (wakeFlushTimer) return;
+    const budgetLeft = wakeBatchMs() - (Date.now() - wakeFirstQueuedAt);
+    if (budgetLeft <= 0 || !siblingsRunning()) {
+      // Small grace so a sibling that settles in the same instant joins the
+      // same message instead of waking the session twice.
+      wakeFlushTimer = setTimeout(() => {
+        wakeFlushTimer = undefined;
+        void flushWake();
+      }, 300);
+      return;
+    }
+    wakeFlushTimer = setTimeout(() => {
+      wakeFlushTimer = undefined;
+      scheduleFlush();
+    }, Math.min(500, budgetLeft));
+  }
+
+  async function flushWake(): Promise<void> {
+    const tasks = [...wakeQueue.values()];
+    wakeQueue.clear();
+    wakeFirstQueuedAt = 0;
+    if (tasks.length === 0 || shuttingDown) return;
+    const reg = getRegistry();
+    const readTail = async (id: string, maxBytes: number) => {
+      try {
+        return (await reg.logs(id, maxBytes)).trim();
+      } catch {
+        // A missing log must not suppress the wake-up itself.
+        return "";
+      }
+    };
+    const parts: string[] = [];
+    if (tasks.length === 1) {
+      const task = tasks[0];
+      parts.push(wakeHeader(task));
+      parts.push(`name: ${task.name}`);
+      parts.push(`command: ${task.command}`);
+      parts.push("--- 日志末尾 ---");
+      parts.push((await readTail(task.id, 4000)) || "(no output)");
+    } else {
+      const failed = tasks.filter((t) => t.status !== "done").length;
+      parts.push(
+        `${tasks.length} 个后台任务已结束` +
+          (failed ? `（${failed} 个非 done）` : "（全部 done）") +
+          "：",
+      );
+      for (const task of tasks) {
+        parts.push(`- ${task.id} [${task.status}]${wakeExit(task)} · ${wakeSeconds(task)}s · ${task.name}`);
+      }
+      for (const task of tasks) {
+        parts.push("");
+        parts.push(`--- ${task.id} [${task.status}] 日志末尾 ---`);
+        parts.push((await readTail(task.id, 1200)) || "(no output)");
+      }
+    }
+    parts.push(
+      "",
+      "这些任务是在后台跑完后自动唤起的，请基于上面的结果继续（不必再 bg_status 轮询）。",
+    );
+    sendWakeMessage(parts.join("\n"));
+  }
+
+  function wakeSeconds(task: BgTaskSnapshot): number {
+    return Math.max(
       0,
       Math.round(((task.endedAt ?? Date.now()) - task.startedAt) / 1000),
     );
-    const text = [
+  }
+
+  function wakeExit(task: BgTaskSnapshot): string {
+    return task.exitCode === null ? "" : ` exitCode=${task.exitCode}`;
+  }
+
+  function wakeHeader(task: BgTaskSnapshot): string {
+    return (
       `后台任务已结束：${task.id} [${task.status}]` +
-        (task.exitCode === null ? "" : ` exitCode=${task.exitCode}`) +
-        ` · ${seconds}s`,
-      `name: ${task.name}`,
-      `command: ${task.command}`,
-      "--- 日志末尾 ---",
-      tail || "(no output)",
-      "",
-      "该任务是在后台跑完后自动唤起的，请基于上面的结果继续（不必再 bg_status 轮询）。",
-    ].join("\n");
+      wakeExit(task) +
+      ` · ${wakeSeconds(task)}s`
+    );
+  }
+
+  function sendWakeMessage(text: string): void {
     try {
       const maybe = pi.sendMessage(
         { customType: "bash-bg-wake", content: text, display: true },
@@ -496,6 +592,11 @@ export function createExtension(
   pi.on("session_shutdown", () => {
     shuttingDown = true;
     wakeArmed.clear();
+    wakeQueue.clear();
+    if (wakeFlushTimer) {
+      clearTimeout(wakeFlushTimer);
+      wakeFlushTimer = undefined;
+    }
     registry?.dispose();
     registry = undefined;
   });

@@ -36,6 +36,14 @@ async function waitFor(check: () => boolean, timeoutMs = 8000): Promise<void> {
   }
 }
 
+// Windows keeps the log streams busy for a moment after shutdown; retry the
+// rmdir instead of failing the assertions that already ran.
+async function teardown(pi: any, dir: string): Promise<void> {
+  pi.handlers.get("session_shutdown")?.();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
 const testBackend: BackendCandidate = {
   id: "gitbash",
   kind: "bash",
@@ -363,5 +371,75 @@ test("PI_BASH_BG_WAKE=0 disables the wake-up", async () => {
     if (previous === undefined) delete process.env.PI_BASH_BG_WAKE;
     else process.env.PI_BASH_BG_WAKE = previous;
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("coalesces sibling tasks into one wake-up message", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-wake-"));
+  const pi: any = fakePi();
+  try {
+    await setupExtension(pi, dir);
+    const ctx: any = { cwd: dir };
+    const bash = pi.tools.get("bash");
+    const first: any = await bash.execute(
+      "call_1",
+      { command: "setTimeout(()=>console.log('batch-A'),1600)", timeout: 1 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const second: any = await bash.execute(
+      "call_2",
+      { command: "setTimeout(()=>console.log('batch-B'),2600)", timeout: 1 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    await waitFor(() => pi.messages.length > 0, 12000);
+    // Give a stray second wake the chance to show up before asserting.
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    assert.equal(pi.messages.length, 1, "one wake-up for the whole batch");
+    const text = pi.messages[0].message.content as string;
+    assert.match(text, /2 个后台任务已结束/);
+    assert.ok(text.includes(first.details.taskId), "missing first task id");
+    assert.ok(text.includes(second.details.taskId), "missing second task id");
+    assert.match(text, /batch-A/);
+    assert.match(text, /batch-B/);
+  } finally {
+    await teardown(pi, dir);
+  }
+});
+
+test("a long-lived task cannot hold a finished sibling hostage", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-wake-"));
+  const previous = process.env.PI_BASH_BG_WAKE_BATCH_MS;
+  process.env.PI_BASH_BG_WAKE_BATCH_MS = "1200";
+  const pi: any = fakePi();
+  try {
+    await setupExtension(pi, dir);
+    const ctx: any = { cwd: dir };
+    const bash = pi.tools.get("bash");
+    await bash.execute(
+      "call_1",
+      { command: "setTimeout(()=>console.log('quick'),1600)", timeout: 1 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const long: any = await bash.execute(
+      "call_2",
+      { command: "setTimeout(()=>console.log('slow'),20000)", timeout: 1 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    await waitFor(() => pi.messages.length > 0, 12000);
+    const text = pi.messages[0].message.content as string;
+    assert.match(text, /quick/, "finished task reported without waiting");
+    assert.ok(long.details.taskId, "long task still registered");
+  } finally {
+    if (previous === undefined) delete process.env.PI_BASH_BG_WAKE_BATCH_MS;
+    else process.env.PI_BASH_BG_WAKE_BATCH_MS = previous;
+    await teardown(pi, dir);
   }
 });

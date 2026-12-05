@@ -45,7 +45,7 @@
 ## 当前功能
 
 - 覆盖内置 `bash`：短命令同步返回，长命令自动转后台。
-- 后台任务完成时自动唤起新一轮对话（`bash-bg-wake`），不必轮询等结果。
+- 后台任务完成时自动唤起新一轮对话（`bash-bg-wake`），不必轮询等结果；同批多个任务合并成一条消息。
 - 显式创建、查询、读日志、等待或终止后台任务。
 - 前台取消时清理任务树；保留 Pi 的 PATH 与会话环境变量。
 - Windows：`auto` 按固定顺序解析后端，可用 `/bash-select` 覆盖并持久保存。
@@ -159,6 +159,8 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 行为约定：
 
 - 只对“转后台时仍在运行”的任务挂回调；5 秒内就跑完的命令照旧同步返回，不会多一条消息。
+- **一批任务合并成一条消息。** 任务 settle 后先进队列，等注册表里没有其他 running 任务了才一次性发出（同批多任务 = 一次打断，而不是 N 次），每条带状态汇总 + 各自日志末尾。
+- 长命任务不会扣住已完成的兄弟：等待上限由 `PI_BASH_BG_WAKE_BATCH_MS` 控制（默认 15s），超过就把手上已有的结果先发出去。
 - 已经拿到终态结果的任务不再唤起：`bg_join` 等到了终态、或 `bg_logs` / `bg_status` 看到 `done`/`failed`/`killed` 之后，回调自动作废。`bg_join` 返回 `still running`（等待超时）不算看到结果，后续完成时仍会唤起。
 - `bg_kill` 视为已处理，不唤起。
 - 一轮对话还在进行时同样安全：消息以 `followUp` 投递，不会插进正在执行的工具调用中间。
@@ -167,6 +169,7 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 
 - `PI_BASH_BG_THRESHOLD_MS`：`bash` 的前台等待毫秒数（默认 5000），不影响 `bg_run`。
 - `PI_BASH_BG_WAKE=0`：关闭完成回调（默认开启）。
+- `PI_BASH_BG_WAKE_BATCH_MS`：合并唤起的最长等待（默认 15000）。
 - `PI_CODING_AGENT_DIR`：Pi agent 状态目录；Windows 的扩展状态文件位于该目录下的 `pi-bash-bg.json`（Linux 不读取）。
 
 ## 项目结构
