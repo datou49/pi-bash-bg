@@ -10,9 +10,11 @@ import { createBackendStateStore } from "../src/state.ts";
 function fakePi() {
   const tools = new Map<string, any>();
   const handlers = new Map<string, any>();
+  const messages: any[] = [];
   return {
     tools,
     handlers,
+    messages,
     registerTool(tool: any) {
       tools.set(tool.name, tool);
     },
@@ -20,7 +22,18 @@ function fakePi() {
     on(event: string, handler: any) {
       handlers.set(event, handler);
     },
+    sendMessage(message: any, options?: any) {
+      messages.push({ message, options });
+    },
   };
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 8000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for wake-up");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }
 
 const testBackend: BackendCandidate = {
@@ -272,6 +285,83 @@ test("aborting bg_join stops waiting but leaves the task running", async () => {
       .get("bg_kill")
       .execute("call_4", { taskId }, undefined, undefined, ctx);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("wakes the session when a backgrounded task finishes unobserved", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-wake-"));
+  try {
+    const pi: any = fakePi();
+    await setupExtension(pi, dir);
+    const ctx: any = { cwd: dir };
+    const launched: any = await pi.tools.get("bash").execute(
+      "call_1",
+      { command: "setTimeout(()=>console.log('wake-done'),1600)", timeout: 1 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.match(launched.content[0].text as string, /background task created/);
+    assert.equal(pi.messages.length, 0, "no wake-up while the task runs");
+
+    await waitFor(() => pi.messages.length > 0);
+    const wake = pi.messages[0];
+    assert.equal(wake.message.customType, "bash-bg-wake");
+    assert.equal(wake.options.triggerTurn, true);
+    assert.equal(wake.options.deliverAs, "followUp");
+    assert.match(wake.message.content as string, /\[done\]/);
+    assert.match(wake.message.content as string, /wake-done/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("stays quiet when the agent already saw the terminal result", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-wake-"));
+  try {
+    const pi: any = fakePi();
+    await setupExtension(pi, dir);
+    const ctx: any = { cwd: dir };
+    const launched: any = await pi.tools.get("bash").execute(
+      "call_1",
+      { command: "setTimeout(()=>console.log('joined-done'),1600)", timeout: 1 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const taskId = launched.details.taskId as string;
+    const joined: any = await pi.tools
+      .get("bg_join")
+      .execute("call_2", { taskId, timeoutSeconds: 20 }, undefined, undefined, ctx);
+    assert.match(joined.content[0].text as string, /status: done/);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.deepEqual(pi.messages, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("PI_BASH_BG_WAKE=0 disables the wake-up", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-wake-"));
+  const previous = process.env.PI_BASH_BG_WAKE;
+  process.env.PI_BASH_BG_WAKE = "0";
+  try {
+    const pi: any = fakePi();
+    await setupExtension(pi, dir);
+    const ctx: any = { cwd: dir };
+    await pi.tools.get("bash").execute(
+      "call_1",
+      { command: "setTimeout(()=>console.log('quiet-done'),1600)", timeout: 1 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    assert.deepEqual(pi.messages, []);
+  } finally {
+    if (previous === undefined) delete process.env.PI_BASH_BG_WAKE;
+    else process.env.PI_BASH_BG_WAKE = previous;
     await rm(dir, { recursive: true, force: true });
   }
 });

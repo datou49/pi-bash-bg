@@ -33,6 +33,8 @@ export interface TaskRegistry {
   logs(idOrPrefix: string, maxBytes?: number): Promise<string>;
   kill(idOrPrefix: string): Promise<BgTaskSnapshot>;
   waitFor(idOrPrefix: string, timeoutMs?: number): Promise<BgTaskSnapshot>;
+  /** Resolve when the task settles, with no timeout. Used by wake-up hooks. */
+  settled(idOrPrefix: string): Promise<BgTaskSnapshot>;
   dispose(): void;
 }
 
@@ -244,6 +246,12 @@ export function createTaskRegistry(opts: {
     }
   }
 
+  function settled(idOrPrefix: string): Promise<BgTaskSnapshot> {
+    const t = resolve(idOrPrefix);
+    if (t.snapshot.status !== "running") return Promise.resolve(snapshotOf(t));
+    return t.done;
+  }
+
   function dispose(): void {
     for (const t of tasks.values()) {
       if (t.snapshot.status === "running") {
@@ -253,5 +261,5 @@ export function createTaskRegistry(opts: {
     }
   }
 
-  return { start, get, list, logs, kill, waitFor, dispose };
+  return { start, get, list, logs, kill, waitFor, settled, dispose };
 }

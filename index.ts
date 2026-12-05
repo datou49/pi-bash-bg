@@ -27,6 +27,7 @@ import {
 import {
   DEFAULT_LOGS_MAX_BYTES,
   createTaskRegistry,
+  type BgTaskSnapshot,
   type TaskRegistry,
 } from "./src/registry.ts";
 import { DEFAULT_THRESHOLD_MS, runBash } from "./src/exec.ts";
@@ -181,6 +182,15 @@ export function createExtension(
   let initialized = false;
   const notifiedWarnings = new Set<string>();
 
+  // Wake-up: a task the agent left running in the background settles after the
+  // turn ended, so Pi would sit idle until the user asks. Instead inject a
+  // message that starts a fresh turn. Disable with PI_BASH_BG_WAKE=0.
+  const wakeEnabled = process.env.PI_BASH_BG_WAKE !== "0";
+  const wakeArmed = new Set<string>();
+  const wakeObserved = new Set<string>();
+  const activeWaits = new Map<string, number>();
+  let shuttingDown = false;
+
   function selectionKey(selection: BackendSelection): string {
     return `${selection.backend}:${selection.shellPath ?? ""}`;
   }
@@ -254,6 +264,87 @@ export function createExtension(
     }
   }
 
+  // Remember that the agent already saw this task's terminal result, so the
+  // wake-up hook stays quiet instead of repeating what the transcript holds.
+  function observeIfSettled(idOrPrefix: string | undefined): void {
+    if (!idOrPrefix) return;
+    let task: BgTaskSnapshot;
+    try {
+      task = getRegistry().get(idOrPrefix);
+    } catch {
+      return;
+    }
+    if (task.status === "running") return;
+    wakeObserved.add(task.id);
+    wakeArmed.delete(task.id);
+  }
+
+  function armWake(taskId: string | undefined): void {
+    if (!wakeEnabled || !taskId) return;
+    const reg = getRegistry();
+    let current: BgTaskSnapshot;
+    try {
+      current = reg.get(taskId);
+    } catch {
+      return;
+    }
+    // Already finished inside the tool call: the agent has the result inline.
+    if (current.status !== "running") return;
+    wakeArmed.add(current.id);
+    void reg
+      .settled(current.id)
+      .then((task) => {
+        if (!wakeArmed.delete(task.id)) return;
+        return maybeWake(task);
+      })
+      .catch(() => {
+        wakeArmed.delete(current.id);
+      });
+  }
+
+  async function maybeWake(task: BgTaskSnapshot): Promise<void> {
+    // Let an in-flight bg_join / bg_logs deliver the terminal result first: the
+    // agent that already sees the outcome must not be woken again.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    if (shuttingDown) return;
+    if (wakeObserved.delete(task.id)) return;
+    if ((activeWaits.get(task.id) ?? 0) > 0) return;
+    await sendWake(task);
+  }
+
+  async function sendWake(task: BgTaskSnapshot): Promise<void> {
+    let tail = "";
+    try {
+      tail = (await getRegistry().logs(task.id, 4000)).trim();
+    } catch {
+      // A missing log must not suppress the wake-up itself.
+    }
+    const seconds = Math.max(
+      0,
+      Math.round(((task.endedAt ?? Date.now()) - task.startedAt) / 1000),
+    );
+    const text = [
+      `后台任务已结束：${task.id} [${task.status}]` +
+        (task.exitCode === null ? "" : ` exitCode=${task.exitCode}`) +
+        ` · ${seconds}s`,
+      `name: ${task.name}`,
+      `command: ${task.command}`,
+      "--- 日志末尾 ---",
+      tail || "(no output)",
+      "",
+      "该任务是在后台跑完后自动唤起的，请基于上面的结果继续（不必再 bg_status 轮询）。",
+    ].join("\n");
+    try {
+      const maybe = pi.sendMessage(
+        { customType: "bash-bg-wake", content: text, display: true },
+        { triggerTurn: true, deliverAs: "followUp" },
+      ) as unknown as Promise<void> | undefined;
+      if (maybe && typeof maybe.catch === "function") maybe.catch(() => {});
+    } catch {
+      // Best effort: failing to wake must never break the task registry.
+    }
+  }
+
   function registerBashTool(
     candidate: BackendCandidate | undefined,
     error: string | undefined,
@@ -268,6 +359,7 @@ export function createExtension(
       promptGuidelines: [
         backendSyntax(candidate),
         "Commands running longer than ~5s return 'background task created' with a taskId instead of blocking; use bg_status/bg_logs/bg_kill to follow up.",
+        "When a background task finishes after the turn ended, Pi is woken up automatically with the task result; you may end the turn instead of polling with bg_join.",
       ],
       parameters: bashSchema,
       async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -294,6 +386,7 @@ export function createExtension(
           });
           const output = annotateBackendWarning(result.text, current.state.warning);
           if (result.background) {
+            armWake(result.taskId);
             return textResult(output, { taskId: result.taskId });
           }
           if (result.exitCode !== 0 && result.exitCode !== null) {
@@ -401,6 +494,8 @@ export function createExtension(
   }
 
   pi.on("session_shutdown", () => {
+    shuttingDown = true;
+    wakeArmed.clear();
     registry?.dispose();
     registry = undefined;
   });
@@ -482,6 +577,7 @@ export function createExtension(
           ? (update) => onUpdate(update as any)
           : undefined,
       });
+      armWake(result.taskId);
       return textResult(
         annotateBackendWarning(result.text, current.state.warning),
         { taskId: result.taskId },
@@ -498,6 +594,7 @@ export function createExtension(
       const reg = getRegistry();
       if (params.taskId) {
         const t = reg.get(params.taskId);
+        observeIfSettled(t.id);
         return textResult(
           [
             `taskId: ${t.id}`,
@@ -534,6 +631,7 @@ export function createExtension(
           : DEFAULT_LOGS_MAX_BYTES;
       const logs = await reg.logs(params.taskId, maxBytes);
       const t = reg.get(params.taskId);
+      observeIfSettled(t.id);
       return textResult(logs || "(no output yet)", {
         taskId: t.id,
         status: t.status,
@@ -550,12 +648,14 @@ export function createExtension(
       const reg = getRegistry();
       const before = reg.get(params.taskId);
       if (before.status !== "running") {
+        observeIfSettled(before.id);
         return textResult(`task ${before.id} already ${before.status}`, {
           taskId: before.id,
           status: before.status,
         });
       }
       const after = await reg.kill(params.taskId);
+      observeIfSettled(after.id);
       return textResult(`killed ${after.id}`, {
         taskId: after.id,
         status: after.status,
@@ -582,6 +682,13 @@ export function createExtension(
       const timeoutMs =
         Math.min(Math.max(Math.floor(params.timeoutSeconds), 1), 3600) * 1000;
       if (signal?.aborted) throw new Error("Command aborted");
+      let waitedId: string | undefined;
+      try {
+        waitedId = reg.get(params.taskId).id;
+        activeWaits.set(waitedId, (activeWaits.get(waitedId) ?? 0) + 1);
+      } catch {
+        waitedId = undefined;
+      }
       let onAbort: (() => void) | undefined;
       const abortPromise = signal
         ? new Promise<never>((_, reject) => {
@@ -597,6 +704,7 @@ export function createExtension(
             ])
           : await reg.waitFor(params.taskId, timeoutMs);
         const tail = await reg.logs(params.taskId, 2000);
+        observeIfSettled(t.id);
         return textResult(
           [
             `taskId: ${t.id}`,
@@ -621,6 +729,11 @@ export function createExtension(
         throw err;
       } finally {
         if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+        if (waitedId) {
+          const left = (activeWaits.get(waitedId) ?? 1) - 1;
+          if (left <= 0) activeWaits.delete(waitedId);
+          else activeWaits.set(waitedId, left);
+        }
       }
     },
   });

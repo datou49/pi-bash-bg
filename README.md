@@ -45,6 +45,7 @@
 ## 当前功能
 
 - 覆盖内置 `bash`：短命令同步返回，长命令自动转后台。
+- 后台任务完成时自动唤起新一轮对话（`bash-bg-wake`），不必轮询等结果。
 - 显式创建、查询、读日志、等待或终止后台任务。
 - 前台取消时清理任务树；保留 Pi 的 PATH 与会话环境变量。
 - Windows：`auto` 按固定顺序解析后端，可用 `/bash-select` 覆盖并持久保存。
@@ -148,12 +149,24 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 
 后台任务属于当前 Pi 会话，不是常驻服务：
 
-- `session_shutdown` 时运行中的任务会被终止。
+- `session_shutdown` 时运行中的任务会被终止，因此自动唤起只在 Pi 进程存活期间生效（结束一轮对话可以，退出 Pi 不行）。
 - 任务表在内存中，重启后 `bg_status` 不再认识旧的 `taskId`；日志文件仍留在临时目录。
+
+## 完成回调（自动唤起）
+
+任务在后台跑完后，不需要人再催一句：只要这一轮对话已经结束，扩展会用 `pi.sendMessage(..., { triggerTurn: true, deliverAs: "followUp" })` 注入一条 `bash-bg-wake` 消息，Pi 随即开新一轮 turn，把任务状态、退出码、耗时和日志末尾交给模型。
+
+行为约定：
+
+- 只对“转后台时仍在运行”的任务挂回调；5 秒内就跑完的命令照旧同步返回，不会多一条消息。
+- 已经拿到终态结果的任务不再唤起：`bg_join` 等到了终态、或 `bg_logs` / `bg_status` 看到 `done`/`failed`/`killed` 之后，回调自动作废。`bg_join` 返回 `still running`（等待超时）不算看到结果，后续完成时仍会唤起。
+- `bg_kill` 视为已处理，不唤起。
+- 一轮对话还在进行时同样安全：消息以 `followUp` 投递，不会插进正在执行的工具调用中间。
 
 ## 配置
 
 - `PI_BASH_BG_THRESHOLD_MS`：`bash` 的前台等待毫秒数（默认 5000），不影响 `bg_run`。
+- `PI_BASH_BG_WAKE=0`：关闭完成回调（默认开启）。
 - `PI_CODING_AGENT_DIR`：Pi agent 状态目录；Windows 的扩展状态文件位于该目录下的 `pi-bash-bg.json`（Linux 不读取）。
 
 ## 项目结构
