@@ -531,6 +531,8 @@ export function createExtension(
         "Creating a background task is not success: read bg_join/bg_logs (or the wake-up message) for the exit code before reporting it as done.",
         "Run independent commands concurrently: one bash call per command in the same tool block. The wake-up coalesces the whole batch into a single message.",
         "The user can press f8 to release a foreground wait and let the command keep running in the background; mention it when a command is expected to be slow.",
+        "Background tasks belong to this Pi session: quitting Pi kills running tasks and the wake-up only fires while Pi runs. For work that must survive the process, use nohup, a scheduler, or CI.",
+        "Aborting the bash foreground wait (ESC) kills the process tree; aborting bg_join only stops waiting and leaves the task running.",
       ],
       parameters: bashSchema,
       async execute(_toolCallId, params, signal, onUpdate, ctx) {
