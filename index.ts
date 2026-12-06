@@ -113,7 +113,7 @@ function bashSchemaFor(waitLabel: string) {
     command: Type.String({ description: "Shell command to execute" }),
     timeout: Type.Optional(
       Type.Number({
-        description: `Foreground wait budget in seconds before auto-converting to a background task (default ${waitLabel}, maximum 86400). Omit it to use the configured wait; pass a larger value when the command is known to be slow but should still be waited for.`,
+        description: `Hard budget in seconds (maximum 86400): when it expires the command is killed and its partial output is returned as an error. Omit it to use the configured foreground wait (${waitLabel}), which releases the command to a background task instead of killing it.`,
       }),
     ),
     background: Type.Optional(
@@ -178,7 +178,7 @@ function backendDescription(
     ? `${candidate.label} at ${candidate.path}`
     : "no supported backend";
   const failure = error ? ` ${error}` : "";
-  return `Execute commands through ${target}. Returns stdout/stderr. Commands running longer than ${waitLabel} auto-convert to background tasks: the result is 'background task created' with a taskId — follow up with bg_status/bg_logs/bg_kill.${failure}`;
+  return `Execute commands through ${target}. Returns stdout/stderr. A command still running after ${waitLabel} (no explicit \`timeout\`) converts to a background task: the result is 'background task created' with a taskId — follow up with bg_status/bg_logs/bg_kill. An explicit \`timeout\` is a hard budget that kills the command.${failure}`;
 }
 
 function backendPromptSnippet(
@@ -641,12 +641,13 @@ export function createExtension(
       promptSnippet: backendPromptSnippet(candidate, waitLabel),
       promptGuidelines: [
         backendSyntax(candidate),
-        `The foreground wait is ${waitLabel}: a command that finishes inside it returns its output in this call. Leave \`timeout\` unset unless the command is known to be slow; a large \`timeout\` makes the tool block in the foreground for that long instead of backgrounding.`,
-        `Commands running longer than ${waitLabel} return 'background task created' with a taskId instead of blocking; follow up with bg_status/bg_logs/bg_join/bg_kill.`,
+        `Leave \`timeout\` unset by default: the foreground wait is ${waitLabel}, and a command still running then is released to a background task (follow up with bg_join) instead of being killed.`,
+        "Never pass `timeout` as a safety net: it is a hard kill budget, not a longer wait. A command that outlives it is killed and its work is lost. Pass `timeout` only when the user asked for a deadline, or when you deliberately want a command abandoned if it hangs.",
+        `Commands running longer than ${waitLabel} (no \`timeout\`) return 'background task created' with a taskId instead of blocking; follow up with bg_status/bg_logs/bg_join/bg_kill.`,
         "When a background task finishes after the turn ended, Pi is woken up automatically with the result; end the turn instead of polling, and never sleep-poll.",
         "Creating a background task is not success: read bg_join/bg_logs (or the wake-up message) for the exit code before reporting it as done.",
         "Run independent commands concurrently: one bash call per command in the same tool block. The wake-up coalesces the whole batch into a single message.",
-        "The user can press f8 to release a foreground wait and let the command keep running in the background; mention it when a command is expected to be slow.",
+        "The user can press f8 to release a foreground wait and let the command keep running in the background; mention it when a command is expected to be slow. Pressing f8 also cancels any `timeout` deadline, so the command is no longer killed afterwards.",
         "Background tasks belong to this Pi session: quitting Pi kills running tasks and the wake-up only fires while Pi runs. For work that must survive the process, use nohup, a scheduler, or CI.",
         "Aborting the bash foreground wait (ESC) kills the process tree; aborting bg_join only stops waiting and leaves the task running.",
       ],
@@ -669,10 +670,20 @@ export function createExtension(
           params.timeout > 0
             ? params.timeout * 1000
             : resolveThresholdMs(current.state.thresholdMs);
+        // An explicit `timeout` is a deadline the caller chose, so missing it is
+        // a failure (kill); the configured wait is only a soft threshold that
+        // releases the command to the background.
+        const onTimeout: "detach" | "kill" =
+          typeof params.timeout === "number" &&
+          Number.isFinite(params.timeout) &&
+          params.timeout > 0
+            ? "kill"
+            : "detach";
         try {
           const result = await runBash(reg, params.command, {
             cwd,
             thresholdMs: limitMs,
+            onTimeout,
             background: params.background,
             signal: signal ?? undefined,
             executor: createBackendExecutor(current.candidate!),

@@ -298,3 +298,76 @@ test("a truncated foreground result names the full log file", async () => {
     }
   });
 });
+
+test("the detach threshold releases a slow command instead of killing it", async () => {
+  await withRegistry(async (dir) => {
+    const registry = createTestRegistry(dir);
+    try {
+      const result = await runBash(registry, "setTimeout(()=>{},30000)", {
+        cwd: dir,
+        thresholdMs: 200,
+        onTimeout: "detach",
+      });
+      assert.equal(result.background, true);
+      assert.ok(result.taskId);
+      assert.equal(registry.get(result.taskId!).status, "running");
+    } finally {
+      registry.dispose();
+    }
+  });
+});
+
+test("an explicit timeout kills the command and returns its partial output", async () => {
+  await withRegistry(async (dir) => {
+    const registry = createTestRegistry(dir);
+    try {
+      const pending = runBash(
+        registry,
+        "console.log('half-way'); setTimeout(()=>console.log('never'),30000)",
+        { cwd: dir, thresholdMs: 400, onTimeout: "kill" },
+      );
+      await assert.rejects(pending, (error: Error) => {
+        assert.match(error.message, /killed after the 400ms timeout budget/i);
+        // The work done before the deadline must not disappear with the kill.
+        assert.match(error.message, /half-way/);
+        assert.match(error.message, /background: true|bg_run/);
+        assert.doesNotMatch(error.message, /never/);
+        return true;
+      });
+      const tasks = registry.list();
+      assert.equal(tasks.length, 1);
+      assert.equal(tasks[0].status, "killed");
+      assert.notEqual(tasks[0].exitCode, 0);
+    } finally {
+      registry.dispose();
+    }
+  });
+});
+
+test("a user detach cancels the timeout deadline instead of arming it", async () => {
+  await withRegistry(async (dir) => {
+    const registry = createTestRegistry(dir);
+    try {
+      const pending = runBash(registry, "setTimeout(()=>{},30000)", {
+        cwd: dir,
+        thresholdMs: 400,
+        onTimeout: "kill",
+      });
+      setTimeout(() => {
+        const task = registry.list()[0];
+        registry.detach(task.id);
+      }, 100);
+      const result = await pending;
+      assert.equal(result.background, true);
+      assert.match(result.text, /released by the user/);
+      assert.match(result.text, /deadline is cancelled/);
+      // Past the original deadline the task is still alive: f8 bought the
+      // command its full life back, it did not just postpone the kill.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      assert.equal(registry.get(result.taskId!).status, "running");
+      await registry.kill(result.taskId!);
+    } finally {
+      registry.dispose();
+    }
+  });
+});

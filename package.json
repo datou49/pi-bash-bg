@@ -1,6 +1,6 @@
 {
   "name": "pi-bash-bg",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Pi extension: bash auto-converts to background tasks after a threshold; bg_run/bg_status/bg_logs/bg_kill stay minimal (Windows backend selection, POSIX system bash)",
   "type": "module",
   "license": "MIT",

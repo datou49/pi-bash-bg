@@ -4,7 +4,7 @@
 
 *长命令转后台，工具循环不再被前台等待占住。*
 
-<img src="https://img.shields.io/badge/version-0.3.0-EB0404?labelColor=181818" alt="Version: 0.3.0">
+<img src="https://img.shields.io/badge/version-0.4.0-EB0404?labelColor=181818" alt="Version: 0.4.0">
 <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-181818" alt="platform: Windows | Linux">
 <img src="https://img.shields.io/badge/license-MIT-FDFDFD?labelColor=181818" alt="License: MIT">
 
@@ -25,18 +25,22 @@
 > [!IMPORTANT]
 > 两个平台共用同一套后台语义，后端模型不同：Windows 默认 `auto` 自动解析 PowerShell / Git Bash，需要时用 `/bash-select` 覆盖；Linux 固定使用系统 Bash，不注册 `/bash-select`。
 
-内置 `bash` 没有默认超时，长命令会一直占住当前工具调用；传 `timeout` 也只是在超时后杀掉命令。本扩展把等待预算和进程生命周期分开：前台等约 30s（`timeout` 可调，`/bash-bg` 可改），超时即转后台并返回 `background task created` + `taskId`，命令继续运行。
+内置 `bash` 没有默认超时，长命令会一直占住当前工具调用；传 `timeout` 也只是在超时后杀掉命令。本扩展把**等待预算**和**进程寿命**分开，并按调用意图分两种语义：
 
-为什么不是 5s：只差几秒就结束的命令，5s 转后台会让 Agent 多跑一轮模型请求（先拿到 `background task created`，再 `bg_join` 收结果）。等待本身是免费的 —— 模型反正卡在同一条命令上 —— 所以只有真正的长任务（dev server、大构建）才值得付转后台的代价。
+- **不传 `timeout`**：前台等约 30s（`/bash-bg` 可改），到点**转后台**并返回 `background task created` + `taskId`，命令继续运行。模型没承诺任何预算，就不该因为它慢而擦掉它。
+- **传了 `timeout: 60`**：这是模型自己立的**硬预算**，到点**杀掉**进程，但会把已经产生的输出一起返回，当作失败交给模型纠错。和内置 `bash` 语义一致。
+
+为什么默认不是 5s：只差几秒就结束的命令，5s 转后台会让 Agent 多跑一轮模型请求（先拿到 `background task created`，再 `bg_join` 收结果）。等待本身是免费的 —— 模型反正卡在同一条命令上 —— 所以只有真正的长任务（dev server、大构建）才值得付转后台的代价。
 
 ## 核心思路
 
 | 情况 | 内置 `bash` | 本扩展 |
 | --- | --- | --- |
-| 不传 `timeout` 的长命令 | 等到命令结束 | 约 30s 后转后台，返回 `taskId` |
-| 传了 `timeout` 且超时 | 杀掉命令并报错，命令不会继续 | 不杀，转后台，后续用 `bg_logs` 取回 |
+| 不传 `timeout` 的长命令 | 等到命令结束 | 约 30s 后转后台，返回 `taskId`，命令继续跑 |
+| 传了 `timeout` 且超时 | 杀掉命令并报错，输出全丢 | 同样杀掉，但带回已产生的输出与重试建议 |
+| 传了 `timeout` 但按了 `f8` | —— | 转后台、**取消 deadline**，命令不再按时被杀 |
 
-超过等待阈值只切换为后台任务，不把命令当作失败，也不重新执行。
+两种语义都不重新执行命令，也都不会把“慢”当成失败（只有显式 `timeout` 到期才算失败）。
 
 | 想知道什么 | 应检查什么 |
 | --- | --- |
@@ -46,11 +50,11 @@
 
 ## 当前功能
 
-- 覆盖内置 `bash`：短命令同步返回，长命令自动转后台。前台等待默认 30s，`/bash-bg` 可改（`5s` ~ `24h`）。
+- 覆盖内置 `bash`：短命令同步返回，长命令自动转后台。前台等待默认 30s，`/bash-bg` 可改（`5s` ~ `24h`）；显式 `timeout` 是硬预算，到点杀进程但保留已产生的输出。
 - 后台任务完成时自动唤起新一轮对话（`bash-bg-wake`），不必轮询等结果；同批多个任务合并成一条消息。
 - 运行中的后台 shell 在页脚状态（`⚙ 2 shells`）与编辑器下方的小组件里实时可见，带 taskId、已跑秒数和命令摘要。
 - 前台等待时按 `f8` 可随时把命令扔到后台，当前对话继续；bash 命令行下会提示这个按键。
-- 使用约定随工具注入（`promptGuidelines`）：不要给长命令传 `timeout`、并发派活、不要 `sleep` 轮询、创建任务不等于成功。因此**不依赖外部 AGENTS.md**，扩展没加载时这些约束也不会碍事。
+- 使用约定随工具注入（`promptGuidelines`）：**不要把 `timeout` 当保险**（它是杀死预算，不是更久的等待）、并发派活、不要 `sleep` 轮询、创建任务不等于成功。因此**不依赖外部 AGENTS.md**，扩展没加载时这些约束也不会碍事。
 - 显式创建、查询、读日志、等待或终止后台任务。
 - 前台取消时清理任务树；保留 Pi 的 PATH 与会话环境变量。
 - Windows：`auto` 按固定顺序解析后端，可用 `/bash-select` 覆盖并持久保存。
@@ -144,7 +148,10 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 
 入口（创建后台任务）：
 
-- `bash {command, timeout?, background?}`（覆盖内置）：`background: true` 直接建任务；否则前台等到 `timeout ?? 配置值`（默认 30s，秒，上限 86400），超时转后台返回 `background task created`，短命令保持原样同步返回。非零退出码（前台）仍抛错，与内置一致。
+- `bash {command, timeout?, background?}`（覆盖内置）：`background: true` 直接建任务；否则前台等到 `timeout ?? 配置值`（默认 30s）。
+  - 没传 `timeout`：到点转后台，返回 `background task created`，命令继续跑（软阈值）。
+  - 传了 `timeout`（秒，上限 86400）：硬预算，到点 `taskkill` 整个进程树，并抛错带回已产生的输出、日志路径与重试建议（软硬两种语义都和内置 `bash` 的“超时=失败”对齐，但不丢输出）。
+  - 非零退出码（前台）仍抛错，与内置一致。
 - `bg_run {command, name?}`：显式建后台任务，立即返回 `taskId`，不受前台阈值影响。
 
 组织（查询/收尾）：`bg_status {taskId?}`、`bg_logs {taskId, maxBytes?}`、`bg_kill {taskId}`、`bg_join {taskId, timeoutSeconds}`。`bg_join` 的等待上限是强制的：`timeoutSeconds` 必填，服务端钳制在 1~3600 秒；等待超时返回 `still running`，不会杀任务。
@@ -153,7 +160,7 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 
 - 中止 `bash` 的前台等待（ESC/signal）会杀掉任务树、不泄漏，并抛出 `Command aborted`。
 - 中止 `bg_join` 只停止等待，任务继续运行，之后仍可用 `bg_status` / `bg_kill`。
-- **不想等但又不想杀**：前台等待中按 `f8`，等待立即释放并返回 `background task created`，命令继续跑，之后照常用 `bg_join` / 唤起取回结果。多个前台等待并发时，`f8` 每次释放其中最新的一条。
+- **不想等但又不想杀**：前台等待中按 `f8`，等待立即释放并返回 `background task created`，命令继续跑，之后照常用 `bg_join` / 唤起取回结果。多个前台等待并发时，`f8` 每次释放其中最新的一条。如果这次调用带了 `timeout`，`f8` 会**取消这个 deadline**（回执里明确写出），命令不再在到点时被杀 —— 否则“保住这条命令”的按键反而会杀掉它。
 
 > 为什么是快捷键而不是鼠标按钮：常规模式下终端拥有 scrollback，组件收不到点击事件（只有 fullscreen 模式才路由鼠标）。所以交互一律留键盘路径，bash 命令行下会显示 `⌨ f8 → background` 提示。
 
@@ -193,6 +200,12 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 
 选择立即生效（重新注册 `bash` 工具，描述与 `promptGuidelines` 同步更新），并写入扩展状态文件，重启后仍然有效。取值范围 1s~24h。
 
+优先级（只有第一项到期会**杀**进程，其他三项到期都是转后台）：
+
+```text
+显式 timeout  >  PI_BASH_BG_THRESHOLD_MS  >  /bash-bg 持久值  >  30s 内置默认
+```
+
 - `PI_BASH_BG_THRESHOLD_MS`：`bash` 的前台等待毫秒数，优先级高于 `/bash-bg` 的持久值（适合单次会话或脚本）。不影响 `bg_run`。
 - `PI_BASH_BG_WAKE=0`：关闭完成回调（默认开启）。
 - `PI_BASH_BG_WAKE_BATCH_MS`：合并唤起的最长等待（默认 15000）。
@@ -225,7 +238,8 @@ pi-bash-bg/
 | Windows + WSL 的 `bash.exe` | 可用但标记为 `WSL Bash`；路径与命令语义是 Linux 的 |
 | `cmd.exe` | 不支持，不作为回退 |
 | 会话结束 | 运行中任务被终止，任务表不跨会话 |
-| 等待超时 | 不杀任务，也不表示任务成功 |
+| 软阈值到期（未传 `timeout`） | 不杀任务，转后台，也不表示任务成功 |
+| 硬预算到期（传了 `timeout`） | 杀掉进程树、视为失败，但带回已产生的输出 |
 | 命令语法 | 必须匹配当前后端，工具名 `bash` 不意味着固定使用 Bash |
 
 ## 设计文档

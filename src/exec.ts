@@ -36,6 +36,17 @@ function tailOf(text: string, maxBytes: number): string {
 export interface RunBashOptions {
   cwd: string;
   thresholdMs?: number;
+  /**
+   * What the foreground budget means when it runs out.
+   *
+   * - `detach` (default): the wait is released, the command keeps running as a
+   *   background task. This is the soft threshold: the model promised nothing,
+   *   so a slow-but-healthy command must not be killed at the deadline.
+   * - `kill`: an explicit `timeout` is a hard budget, so the command is killed
+   *   at the deadline and its partial output is returned as an error — the same
+   *   contract the built-in bash tool has.
+   */
+  onTimeout?: "detach" | "kill";
   background?: boolean;
   name?: string;
   signal?: AbortSignal;
@@ -120,6 +131,27 @@ export async function runBash(
         }
       : undefined,
   });
+  // Read one byte past the limit to detect truncation, then describe it: a
+  // silently shortened result hides the error that usually sits at the top.
+  const collectOutput = async (): Promise<{
+    output: string;
+    truncated: boolean;
+  }> => {
+    const probe = await registry.logs(task.id, DEFAULT_LOGS_MAX_BYTES + 1);
+    const truncated = Buffer.byteLength(probe, "utf8") > DEFAULT_LOGS_MAX_BYTES;
+    const output = (
+      truncated ? await registry.logs(task.id, DEFAULT_LOGS_MAX_BYTES) : probe
+    ).trim();
+    return { output, truncated };
+  };
+  const truncationNote = (truncated: boolean, outputPath: string | undefined) =>
+    truncated
+      ? `\n\n[Showing the last ${Math.round(DEFAULT_LOGS_MAX_BYTES / 1024)}KB of output. Full log: ${outputPath}]`
+      : "";
+  // Quote the budget the way it was configured: sub-second values are legal.
+  const budgetLabel = Number.isInteger(thresholdMs / 1000)
+    ? `${thresholdMs / 1000}s`
+    : `${thresholdMs}ms`;
   if (opts.background) {
     opts.onTaskStarted?.(task.id);
     // The tool call returns now; the task keeps writing to its log on its own.
@@ -151,23 +183,22 @@ export async function runBash(
         ])
       : await registry.waitForeground(task.id, thresholdMs);
     if (outcome.detached) {
+      // Pressing f8 means "stop waiting, but keep the command alive": the
+      // deadline belonged to the foreground wait, so it dies with it. Say so
+      // explicitly — silently extending a hard budget would be a lie.
+      const note =
+        opts.onTimeout === "kill"
+          ? `(foreground wait released by the user; the ${budgetLabel} timeout deadline is cancelled and the command keeps running — stop it with bg_kill)`
+          : "(foreground wait released by the user; the command keeps running)";
       return {
         background: true,
         taskId: task.id,
-        text: `${formatCreated(task)}\n(foreground wait released by the user; the command keeps running)`,
+        text: `${formatCreated(task)}\n${note}`,
         exitCode: null,
       };
     }
     const finished = outcome.task;
-    // Read one byte past the limit to detect truncation, then describe it: a
-    // silently shortened result hides the error that usually sits at the top.
-    const probe = await registry.logs(task.id, DEFAULT_LOGS_MAX_BYTES + 1);
-    const truncated = Buffer.byteLength(probe, "utf8") > DEFAULT_LOGS_MAX_BYTES;
-    const output = (
-      truncated
-        ? await registry.logs(task.id, DEFAULT_LOGS_MAX_BYTES)
-        : probe
-    ).trim();
+    const { output, truncated } = await collectOutput();
     if (finished.status === "failed" && finished.exitCode === null) {
       throw new Error(
         output ||
@@ -177,7 +208,7 @@ export async function runBash(
     return {
       background: false,
       text: truncated
-        ? `${output}\n\n[Showing the last ${Math.round(DEFAULT_LOGS_MAX_BYTES / 1024)}KB of output. Full log: ${finished.outputPath}]`
+        ? `${output}${truncationNote(truncated, finished.outputPath)}`
         : output || "(no output)",
       exitCode: finished.exitCode,
     };
@@ -190,12 +221,30 @@ export async function runBash(
       err instanceof Error &&
       err.message.startsWith("timed out waiting for task")
     ) {
-      return {
-        background: true,
-        taskId: task.id,
-        text: formatCreated(task),
-        exitCode: null,
-      };
+      if (opts.onTimeout !== "kill") {
+        return {
+          background: true,
+          taskId: task.id,
+          text: formatCreated(task),
+          exitCode: null,
+        };
+      }
+      // Hard budget: the caller asked for a deadline, so missing it is a
+      // failure. Kill the tree, but hand back whatever the command printed
+      // before it died — a timeout error with no output is nearly useless.
+      await registry.kill(task.id);
+      const killed = registry.get(task.id);
+      const { output, truncated } = await collectOutput();
+      throw new Error(
+        [
+          `Command killed after the ${budgetLabel} timeout budget.`,
+          output
+            ? `\n${output}${truncationNote(truncated, killed.outputPath)}`
+            : "\n(no output before the kill)",
+          "",
+          `The command did not finish inside the ${budgetLabel} budget. Re-run it with a larger \`timeout\`, pass \`background: true\` (or use bg_run) to let it finish in the background, or press f8 while it runs to release the wait without killing it.`,
+        ].join("\n"),
+      );
     }
     throw err;
   } finally {

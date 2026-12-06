@@ -7,6 +7,11 @@ import { createExtension } from "../index.ts";
 import type { BackendCandidate } from "../src/backends.ts";
 import { createBackendStateStore } from "../src/state.ts";
 
+// An explicit `timeout` is a hard kill budget, so the tests that want a fast
+// detach drive it through the configured foreground wait instead. Set before
+// any tool registration so every bash call in this file sees the same value.
+process.env.PI_BASH_BG_THRESHOLD_MS = "1000";
+
 function fakePi() {
   const tools = new Map<string, any>();
   const handlers = new Map<string, any>();
@@ -104,7 +109,6 @@ test("bash override cuts slow commands to background with task id", async () => 
       "call_1",
       {
         command: "setTimeout(()=>console.log('slow-done'),1500)",
-        timeout: 1,
       },
       undefined,
       undefined,
@@ -315,7 +319,7 @@ test("wakes the session when a backgrounded task finishes unobserved", async () 
     const ctx: any = { cwd: dir };
     const launched: any = await pi.tools.get("bash").execute(
       "call_1",
-      { command: "setTimeout(()=>console.log('wake-done'),1600)", timeout: 1 },
+      { command: "setTimeout(()=>console.log('wake-done'),1600)" },
       undefined,
       undefined,
       ctx,
@@ -343,7 +347,7 @@ test("stays quiet when the agent already saw the terminal result", async () => {
     const ctx: any = { cwd: dir };
     const launched: any = await pi.tools.get("bash").execute(
       "call_1",
-      { command: "setTimeout(()=>console.log('joined-done'),1600)", timeout: 1 },
+      { command: "setTimeout(()=>console.log('joined-done'),1600)" },
       undefined,
       undefined,
       ctx,
@@ -370,7 +374,7 @@ test("PI_BASH_BG_WAKE=0 disables the wake-up", async () => {
     const ctx: any = { cwd: dir };
     await pi.tools.get("bash").execute(
       "call_1",
-      { command: "setTimeout(()=>console.log('quiet-done'),1600)", timeout: 1 },
+      { command: "setTimeout(()=>console.log('quiet-done'),1600)" },
       undefined,
       undefined,
       ctx,
@@ -393,14 +397,14 @@ test("coalesces sibling tasks into one wake-up message", async () => {
     const bash = pi.tools.get("bash");
     const first: any = await bash.execute(
       "call_1",
-      { command: "setTimeout(()=>console.log('batch-A'),1600)", timeout: 1 },
+      { command: "setTimeout(()=>console.log('batch-A'),1600)" },
       undefined,
       undefined,
       ctx,
     );
     const second: any = await bash.execute(
       "call_2",
-      { command: "setTimeout(()=>console.log('batch-B'),2600)", timeout: 1 },
+      { command: "setTimeout(()=>console.log('batch-B'),2600)" },
       undefined,
       undefined,
       ctx,
@@ -431,14 +435,14 @@ test("a long-lived task cannot hold a finished sibling hostage", async () => {
     const bash = pi.tools.get("bash");
     await bash.execute(
       "call_1",
-      { command: "setTimeout(()=>console.log('quick'),1600)", timeout: 1 },
+      { command: "setTimeout(()=>console.log('quick'),1600)" },
       undefined,
       undefined,
       ctx,
     );
     const long: any = await bash.execute(
       "call_2",
-      { command: "setTimeout(()=>console.log('slow'),20000)", timeout: 1 },
+      { command: "setTimeout(()=>console.log('slow'),20000)" },
       undefined,
       undefined,
       ctx,
@@ -474,7 +478,7 @@ test("footer status and below-editor widget track running shells", async () => {
     };
     const launched: any = await pi.tools.get("bash").execute(
       "call_1",
-      { command: "setTimeout(()=>console.log('ui'),6000)", timeout: 1 },
+      { command: "setTimeout(()=>console.log('ui'),6000)" },
       undefined,
       undefined,
       ctx,
@@ -604,14 +608,14 @@ test("a task joined after it was queued is dropped from the batch", async () => 
     const bash = pi.tools.get("bash");
     const first: any = await bash.execute(
       "call_1",
-      { command: "setTimeout(()=>console.log('queued-A'),1600)", timeout: 1 },
+      { command: "setTimeout(()=>console.log('queued-A'),1600)" },
       undefined,
       undefined,
       ctx,
     );
     const second: any = await bash.execute(
       "call_2",
-      { command: "setTimeout(()=>console.log('queued-B'),3200)", timeout: 1 },
+      { command: "setTimeout(()=>console.log('queued-B'),3200)" },
       undefined,
       undefined,
       ctx,
@@ -654,7 +658,7 @@ test("the wake-up waits until the agent is idle", async () => {
     };
     await pi.tools.get("bash").execute(
       "call_1",
-      { command: "setTimeout(()=>console.log('busy-done'),1600)", timeout: 1 },
+      { command: "setTimeout(()=>console.log('busy-done'),1600)" },
       undefined,
       undefined,
       ctx,
@@ -684,7 +688,7 @@ test("a held wake-up is dropped when the agent reads the task first", async () =
     };
     const launched: any = await pi.tools.get("bash").execute(
       "call_1",
-      { command: "setTimeout(()=>console.log('joined-while-busy'),1600)", timeout: 1 },
+      { command: "setTimeout(()=>console.log('joined-while-busy'),1600)" },
       undefined,
       undefined,
       ctx,
@@ -804,6 +808,84 @@ test("the renderer wrapper hands the inner renderer its own component", async ()
       assert.match(lines[0], /echo hi/, `frame ${frame} keeps the inner rendering`);
       assert.match(lines.at(-1), /f8/, `frame ${frame} keeps the hint`);
     }
+  } finally {
+    await teardown(pi, dir);
+  }
+});
+
+test("an explicit timeout kills the bash command instead of backgrounding it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-hard-timeout-"));
+  const pi: any = fakePi();
+  try {
+    await setupExtension(pi, dir);
+    const ctx: any = {
+      cwd: dir,
+      ui: { notify() {}, setStatus() {}, setWidget() {} },
+    };
+    const bash = pi.tools.get("bash");
+    await assert.rejects(
+      bash.execute(
+        "call_timeout",
+        { command: "console.log('partial'); setTimeout(()=>{},30000)", timeout: 1 },
+        undefined,
+        undefined,
+        ctx,
+      ),
+      (error: Error) => {
+        assert.match(error.message, /killed after the 1s timeout budget/);
+        // The output the command managed to produce is not thrown away.
+        assert.match(error.message, /partial/);
+        assert.match(error.message, /bg_run/);
+        return true;
+      },
+    );
+    // The whole tool contract changed here: this call must not hand back a
+    // taskId, and it must not leave a running task behind.
+    const listed: any = await pi.tools
+      .get("bg_status")
+      .execute("call_list", {}, undefined, undefined, ctx);
+    const lines = String(listed.content[0].text).trim().split("\n");
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /\[killed\]/);
+  } finally {
+    await teardown(pi, dir);
+  }
+});
+
+test("the timeout deadline does not apply once f8 released the wait", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-f8-timeout-"));
+  const pi: any = fakePi();
+  try {
+    await setupExtension(pi, dir);
+    const ctx: any = {
+      cwd: dir,
+      ui: { notify() {}, setStatus() {}, setWidget() {} },
+    };
+    const bash = pi.tools.get("bash");
+    const pending = bash.execute(
+      "call_f8",
+      { command: "setTimeout(()=>console.log('survived'),4000)", timeout: 1 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    pi.shortcuts.get("f8").handler(ctx);
+    const result: any = await pending;
+    assert.match(result.content[0].text, /released by the user/);
+    assert.match(result.content[0].text, /timeout deadline is cancelled/);
+    // Past the 1s deadline the command is still alive and finishes normally.
+    const joined: any = await pi.tools
+      .get("bg_join")
+      .execute(
+        "call_join",
+        { taskId: result.details.taskId, timeoutSeconds: 20 },
+        undefined,
+        undefined,
+        ctx,
+      );
+    assert.match(joined.content[0].text, /status: done/);
+    assert.match(joined.content[0].text, /survived/);
   } finally {
     await teardown(pi, dir);
   }
