@@ -26,6 +26,10 @@ function getAgentDir(): string {
 const STATE_VERSION = 1;
 const DEFAULT_STATE_NAME = "pi-bash-bg.json";
 
+/** Bounds for the persisted `/bash-bg` override, in milliseconds. */
+export const MIN_THRESHOLD_MS = 1_000;
+export const MAX_THRESHOLD_MS = 86_400_000;
+
 const VALID_BACKENDS = new Set<BackendId>([
   "auto",
   "bash",
@@ -38,23 +42,40 @@ const VALID_BACKENDS = new Set<BackendId>([
 export interface BackendStateLoad {
   selection: BackendSelection;
   warning?: string;
+  /** Persisted foreground-wait override, set with `/bash-bg`; unset means default. */
+  thresholdMs?: number;
 }
 
 export interface BackendStateStore {
   readonly statePath: string;
   read(): BackendStateLoad;
   write(selection: BackendSelection): void;
+  /** Persist the `/bash-bg` override; `undefined` restores the built-in default. */
+  writeThreshold(thresholdMs: number | undefined): void;
 }
 
 interface StoredState {
   version: number;
   backend: BackendId;
   shellPath?: string;
+  thresholdMs?: number;
   updatedAt: string;
 }
 
 function defaultSelection(): BackendSelection {
   return { backend: "auto" };
+}
+
+/**
+ * A threshold is a convenience knob, not a security boundary: a hand-edited
+ * out-of-range value is ignored (the default applies) instead of invalidating
+ * the whole state file and resetting the backend selection with it.
+ */
+function validThreshold(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const rounded = Math.round(value);
+  if (rounded < MIN_THRESHOLD_MS || rounded > MAX_THRESHOLD_MS) return undefined;
+  return rounded;
 }
 
 function absolutePath(value: string): boolean {
@@ -80,15 +101,23 @@ function usableShellFile(value: string): boolean {
   }
 }
 
-function invalid(message: string): BackendStateLoad {
+function invalid(
+  message: string,
+  thresholdMs?: number,
+): BackendStateLoad {
   return {
     selection: defaultSelection(),
     warning: `${message}; using auto backend`,
+    ...(thresholdMs !== undefined ? { thresholdMs } : {}),
   };
 }
 
+interface ParsedState {
+  selection: BackendSelection;
+  thresholdMs?: number;
+}
 
-function parseStoredState(raw: unknown): BackendSelection | string {
+function parseStoredState(raw: unknown): ParsedState | string {
   if (!raw || typeof raw !== "object") return "state must be a JSON object";
   const value = raw as Partial<StoredState>;
   if (value.version !== STATE_VERSION) {
@@ -110,11 +139,15 @@ function parseStoredState(raw: unknown): BackendSelection | string {
       return `custom shellPath is not a Bash or PowerShell executable: ${value.shellPath}`;
     }
   }
+  const thresholdMs = validThreshold(value.thresholdMs);
   return {
-    backend: value.backend,
-    ...(value.backend === "custom" && value.shellPath
-      ? { shellPath: value.shellPath }
-      : {}),
+    selection: {
+      backend: value.backend,
+      ...(value.backend === "custom" && value.shellPath
+        ? { shellPath: value.shellPath }
+        : {}),
+    },
+    ...(thresholdMs !== undefined ? { thresholdMs } : {}),
   };
 }
 
@@ -151,51 +184,48 @@ export function createBackendStateStore(options?: {
     }
     const selection = parseStoredState(parsed);
     if (typeof selection === "string") {
-      return invalid(`invalid backend state: ${selection}`);
+      return invalid(
+        `invalid backend state: ${selection}`,
+        validThreshold((parsed as Partial<StoredState>).thresholdMs),
+      );
     }
-    if (selection.backend === "custom" && selection.shellPath) {
+    if (
+      selection.selection.backend === "custom" &&
+      selection.selection.shellPath
+    ) {
       try {
-        createCustomCandidate(selection.shellPath);
+        createCustomCandidate(selection.selection.shellPath);
       } catch (error) {
         return invalid(
           `invalid backend state: ${
             error instanceof Error ? error.message : String(error)
           }`,
+          selection.thresholdMs,
         );
       }
     }
-    return { selection };
+    return {
+      selection: selection.selection,
+      ...(selection.thresholdMs !== undefined
+        ? { thresholdMs: selection.thresholdMs }
+        : {}),
+    };
   }
 
-  function write(selection: BackendSelection): void {
-    const validation = parseStoredState({
-      version: STATE_VERSION,
-      backend: selection.backend,
-      shellPath: selection.shellPath,
-    });
-    if (typeof validation === "string") {
-      throw new Error(`Cannot save backend selection: ${validation}`);
+  /** Read the stored file leniently: used to preserve fields a write does not touch. */
+  function readStoredObject(): Partial<StoredState> {
+    try {
+      const parsed = JSON.parse(readFileSync(statePath, "utf8"));
+      return parsed && typeof parsed === "object"
+        ? (parsed as Partial<StoredState>)
+        : {};
+    } catch {
+      return {};
     }
-    if (validation.backend === "custom" && validation.shellPath) {
-      try {
-        createCustomCandidate(validation.shellPath);
-      } catch (error) {
-        throw new Error(
-          `Cannot save backend selection: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
-    }
+  }
+
+  function persist(stored: StoredState): void {
     mkdirSync(dirname(statePath), { recursive: true });
-    const stored: StoredState = {
-      version: STATE_VERSION,
-      backend: validation.backend,
-    ...(validation.backend === "custom" && validation.shellPath
-      ? { shellPath: validation.shellPath }
-      : {}),
-      updatedAt: new Date().toISOString(),
-    };
     const temporaryPath = join(
       dirname(statePath),
       `.${basename(statePath)}.${randomBytes(6).toString("hex")}.tmp`,
@@ -214,5 +244,66 @@ export function createBackendStateStore(options?: {
     }
   }
 
-  return { statePath, read, write };
+  function write(selection: BackendSelection): void {
+    const validation = parseStoredState({
+      version: STATE_VERSION,
+      backend: selection.backend,
+      shellPath: selection.shellPath,
+    });
+    if (typeof validation === "string") {
+      throw new Error(`Cannot save backend selection: ${validation}`);
+    }
+    if (
+      validation.selection.backend === "custom" &&
+      validation.selection.shellPath
+    ) {
+      try {
+        createCustomCandidate(validation.selection.shellPath);
+      } catch (error) {
+        throw new Error(
+          `Cannot save backend selection: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+    // Keep a `/bash-bg` override across backend changes: the two settings are
+    // independent and live in the same file.
+    const thresholdMs = validThreshold(readStoredObject().thresholdMs);
+    persist({
+      version: STATE_VERSION,
+      backend: validation.selection.backend,
+      ...(validation.selection.backend === "custom" &&
+      validation.selection.shellPath
+        ? { shellPath: validation.selection.shellPath }
+        : {}),
+      ...(thresholdMs !== undefined ? { thresholdMs } : {}),
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  function writeThreshold(thresholdMs: number | undefined): void {
+    const current = readStoredObject();
+    const parsed = parseStoredState({
+      version: STATE_VERSION,
+      backend: current.backend ?? "auto",
+      shellPath: current.shellPath,
+    });
+    // A broken backend field must not block saving the threshold: fall back to
+    // auto, which is what `read()` reports for the same file anyway.
+    const selection =
+      typeof parsed === "string" ? defaultSelection() : parsed.selection;
+    const threshold = validThreshold(thresholdMs);
+    persist({
+      version: STATE_VERSION,
+      backend: selection.backend,
+      ...(selection.backend === "custom" && selection.shellPath
+        ? { shellPath: selection.shellPath }
+        : {}),
+      ...(threshold !== undefined ? { thresholdMs: threshold } : {}),
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  return { statePath, read, write, writeThreshold };
 }

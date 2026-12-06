@@ -16,6 +16,8 @@ import {
 } from "./src/backends.ts";
 import {
   createBackendStateStore,
+  MAX_THRESHOLD_MS,
+  MIN_THRESHOLD_MS,
   type BackendStateLoad,
   type BackendStateStore,
 } from "./src/state.ts";
@@ -47,9 +49,44 @@ interface ActiveBackend {
   error?: string;
 }
 
-function thresholdMs(): number {
-  const raw = Number(process.env.PI_BASH_BG_THRESHOLD_MS);
-  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_THRESHOLD_MS;
+function resolveThresholdMs(stored?: number): number {
+  // The environment wins: it is the per-session escape hatch (and what the
+  // tests use), while the state file holds the user's persistent choice.
+  const fromEnv = Number(process.env.PI_BASH_BG_THRESHOLD_MS);
+  if (Number.isFinite(fromEnv) && fromEnv > 0) return Math.round(fromEnv);
+  if (typeof stored === "number" && Number.isFinite(stored) && stored > 0) {
+    return Math.round(stored);
+  }
+  return DEFAULT_THRESHOLD_MS;
+}
+
+/** "~30s" / "~1500ms" — quoted in tool descriptions and notifications. */
+function thresholdLabel(thresholdMs: number): string {
+  const seconds = thresholdMs / 1000;
+  if (!Number.isInteger(seconds)) return `~${thresholdMs}ms`;
+  return seconds >= 1 ? `~${seconds}s` : `~${thresholdMs}ms`;
+}
+
+/**
+ * Parse a `/bash-bg` argument: bare seconds ("30"), an explicit unit
+ * ("30s" / "1500ms"), or "default" / "reset" to clear the override.
+ */
+function parseThresholdArgument(argument: string): number | undefined {
+  const text = argument.trim().toLowerCase().replace(/\s+/g, "");
+  if (text === "default" || text === "reset" || text === "auto") {
+    return undefined;
+  }
+  const match = /^(\d+(?:\.\d+)?)(ms|s)?$/.exec(text);
+  if (!match) {
+    throw new Error(`expected seconds like 30 or 30s, got: ${argument}`);
+  }
+  const value = Math.round(Number(match[1]) * (match[2] === "ms" ? 1 : 1000));
+  if (value < MIN_THRESHOLD_MS || value > MAX_THRESHOLD_MS) {
+    throw new Error(
+      `expected ${MIN_THRESHOLD_MS / 1000}s-${MAX_THRESHOLD_MS / 1000}s, got: ${argument}`,
+    );
+  }
+  return value;
 }
 
 const DEFAULT_WAKE_BATCH_MS = 15_000;
@@ -69,21 +106,24 @@ function textResult(text: string, details?: unknown) {
   return { content: [{ type: "text", text } as const], details };
 }
 
-const bashSchema = Type.Object({
-  command: Type.String({ description: "Shell command to execute" }),
-  timeout: Type.Optional(
-    Type.Number({
-      description:
-        "Foreground wait budget in seconds before auto-converting to a background task (default ~5s, maximum 86400)",
-    }),
-  ),
-  background: Type.Optional(
-    Type.Boolean({
-      description:
-        "Start as a background task immediately and return its task id",
-    }),
-  ),
-});
+// Built per registration so the quoted wait matches what `/bash-bg` (or
+// PI_BASH_BG_THRESHOLD_MS) actually configured.
+function bashSchemaFor(waitLabel: string) {
+  return Type.Object({
+    command: Type.String({ description: "Shell command to execute" }),
+    timeout: Type.Optional(
+      Type.Number({
+        description: `Foreground wait budget in seconds before auto-converting to a background task (default ${waitLabel}, maximum 86400). Omit it to use the configured wait; pass a larger value when the command is known to be slow but should still be waited for.`,
+      }),
+    ),
+    background: Type.Optional(
+      Type.Boolean({
+        description:
+          "Start as a background task immediately and return its task id",
+      }),
+    ),
+  });
+}
 
 const bgRunSchema = Type.Object({
   command: Type.String({
@@ -132,17 +172,21 @@ function backendSyntax(candidate: BackendCandidate | undefined): string {
 function backendDescription(
   candidate: BackendCandidate | undefined,
   error: string | undefined,
+  waitLabel: string,
 ): string {
   const target = candidate
     ? `${candidate.label} at ${candidate.path}`
     : "no supported backend";
   const failure = error ? ` ${error}` : "";
-  return `Execute commands through ${target}. Returns stdout/stderr. Commands running longer than ~5s auto-convert to background tasks: the result is 'background task created' with a taskId — follow up with bg_status/bg_logs/bg_kill.${failure}`;
+  return `Execute commands through ${target}. Returns stdout/stderr. Commands running longer than ${waitLabel} auto-convert to background tasks: the result is 'background task created' with a taskId — follow up with bg_status/bg_logs/bg_kill.${failure}`;
 }
 
-function backendPromptSnippet(candidate: BackendCandidate | undefined): string {
+function backendPromptSnippet(
+  candidate: BackendCandidate | undefined,
+  waitLabel: string,
+): string {
   if (!candidate) return "Shell backend unavailable";
-  return `Execute ${candidate.kind === "powershell" ? "PowerShell" : "Bash"} commands (auto-backgrounds after ~5s)`;
+  return `Execute ${candidate.kind === "powershell" ? "PowerShell" : "Bash"} commands (auto-backgrounds after ${waitLabel})`;
 }
 
 function annotateBackendWarning(text: string, warning: string | undefined): string {
@@ -223,7 +267,14 @@ export function createExtension(
   // Windows-era state file (pwsh7/gitbash/custom) must not leak into Linux runs.
   function effectiveState(stored: BackendStateLoad): BackendStateLoad {
     if (isWindowsPlatform()) return stored;
-    return { selection: { backend: "auto" } };
+    // Keep the platform-neutral threshold override: only the backend choice is
+    // Windows-specific.
+    return {
+      selection: { backend: "auto" },
+      ...(stored.thresholdMs !== undefined
+        ? { thresholdMs: stored.thresholdMs }
+        : {}),
+    };
   }
 
   function loadBackend(forceDiscovery = false): ActiveBackend {
@@ -579,17 +630,19 @@ export function createExtension(
     candidate: BackendCandidate | undefined,
     error: string | undefined,
     warning?: string,
+    thresholdMs: number = DEFAULT_THRESHOLD_MS,
   ): void {
     const diagnostic = [error, warning].filter(Boolean).join(" ") || undefined;
+    const waitLabel = thresholdLabel(thresholdMs);
     pi.registerTool({
       name: "bash",
       label: "bash",
-      description: backendDescription(candidate, diagnostic),
-      promptSnippet: backendPromptSnippet(candidate),
+      description: backendDescription(candidate, diagnostic, waitLabel),
+      promptSnippet: backendPromptSnippet(candidate, waitLabel),
       promptGuidelines: [
         backendSyntax(candidate),
-        "Leave `timeout` unset for long commands: the default ~5s foreground wait is what turns the command into a background task. A large `timeout` makes the tool block in the foreground for that long instead of backgrounding.",
-        "Commands running longer than ~5s return 'background task created' with a taskId instead of blocking; follow up with bg_status/bg_logs/bg_join/bg_kill.",
+        `The foreground wait is ${waitLabel}: a command that finishes inside it returns its output in this call. Leave \`timeout\` unset unless the command is known to be slow; a large \`timeout\` makes the tool block in the foreground for that long instead of backgrounding.`,
+        `Commands running longer than ${waitLabel} return 'background task created' with a taskId instead of blocking; follow up with bg_status/bg_logs/bg_join/bg_kill.`,
         "When a background task finishes after the turn ended, Pi is woken up automatically with the result; end the turn instead of polling, and never sleep-poll.",
         "Creating a background task is not success: read bg_join/bg_logs (or the wake-up message) for the exit code before reporting it as done.",
         "Run independent commands concurrently: one bash call per command in the same tool block. The wake-up coalesces the whole batch into a single message.",
@@ -597,7 +650,7 @@ export function createExtension(
         "Background tasks belong to this Pi session: quitting Pi kills running tasks and the wake-up only fires while Pi runs. For work that must survive the process, use nohup, a scheduler, or CI.",
         "Aborting the bash foreground wait (ESC) kills the process tree; aborting bg_join only stops waiting and leaves the task running.",
       ],
-      parameters: bashSchema,
+      parameters: bashSchemaFor(waitLabel),
       async execute(toolCallId, params, signal, onUpdate, ctx) {
         captureUiCtx(ctx);
         const current = ensureBackend(ctx);
@@ -615,7 +668,7 @@ export function createExtension(
           Number.isFinite(params.timeout) &&
           params.timeout > 0
             ? params.timeout * 1000
-            : thresholdMs();
+            : resolveThresholdMs(current.state.thresholdMs);
         try {
           const result = await runBash(reg, params.command, {
             cwd,
@@ -660,7 +713,12 @@ export function createExtension(
       active = next;
       activeKey = nextKey;
       if (initialized) {
-        registerBashTool(next.candidate, next.error, next.state.warning);
+        registerBashTool(
+          next.candidate,
+          next.error,
+          next.state.warning,
+          resolveThresholdMs(next.state.thresholdMs),
+        );
       }
 
     }
@@ -690,14 +748,20 @@ export function createExtension(
     stateStore.write(selection);
     cachedCandidates = candidates;
     cachedSelectionKey = selectionKey(selection);
+    const stored = stateStore.read();
     const next: ActiveBackend = {
-      state: { selection },
+      state: { selection, ...(stored.thresholdMs !== undefined ? { thresholdMs: stored.thresholdMs } : {}) },
       candidates,
       candidate,
     };
     active = next;
     activeKey = backendKey(next);
-    registerBashTool(candidate, undefined);
+    registerBashTool(
+      candidate,
+      undefined,
+      undefined,
+      resolveThresholdMs(next.state.thresholdMs),
+    );
     ctx?.ui?.notify?.(`bash backend: ${formatBackend(candidate)}`, "info");
   }
 
@@ -975,8 +1039,75 @@ export function createExtension(
     });
   }
 
+  // How long a bash call waits before it becomes a background task is a matter
+  // of taste (a slow build wants 120s, an interactive session wants 15s), so it
+  // is configurable and persisted instead of hard-coded.
+  function applyThreshold(thresholdMs: number | undefined, ctx: any): void {
+    stateStore.writeThreshold(thresholdMs);
+    const stored = stateStore.read();
+    const resolved = resolveThresholdMs(stored.thresholdMs);
+    if (active) {
+      active = { ...active, state: { ...active.state, ...stored } };
+      activeKey = backendKey(active);
+      registerBashTool(
+        active.candidate,
+        active.error,
+        active.state.warning,
+        resolved,
+      );
+    } else {
+      registerBashTool(undefined, undefined, undefined, resolved);
+    }
+    const source =
+      thresholdMs === undefined
+        ? "default"
+        : Number(process.env.PI_BASH_BG_THRESHOLD_MS) > 0
+          ? "saved (PI_BASH_BG_THRESHOLD_MS still wins this session)"
+          : "saved";
+    ctx?.ui?.notify?.(`bash foreground wait: ${thresholdLabel(resolved)} (${source})`, "info");
+  }
+
+  pi.registerCommand("bash-bg", {
+    description:
+      "Set how long bash waits in the foreground before a command becomes a background task",
+    getArgumentCompletions(argumentPrefix: string) {
+      const prefix = argumentPrefix.trim().toLowerCase();
+      return ["15", "30", "60", "120", "300", "default"]
+        .filter((value) => value.startsWith(prefix))
+        .map((value) => ({
+          value,
+          label: value === "default" ? "default (30s)" : `${value}s`,
+        }));
+    },
+    async handler(args: string, ctx: any) {
+      const argument = args.trim();
+      try {
+        if (!argument) {
+          const current = resolveThresholdMs(stateStore.read().thresholdMs);
+          const options = ["5s", "15s", "30s", "60s", "120s", "300s", "default"];
+          const selected = await ctx.ui.select(
+            `bash foreground wait is ${thresholdLabel(current)} — select a new one`,
+            options,
+          );
+          if (!selected) return;
+          applyThreshold(parseThresholdArgument(selected), ctx);
+          return;
+        }
+        applyThreshold(parseThresholdArgument(argument), ctx);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        ctx?.ui?.notify?.(`bash foreground wait not changed: ${message}`, "error");
+      }
+    },
+  });
+
   const initial = syncActive();
-  registerBashTool(initial.candidate, initial.error, initial.state.warning);
+  registerBashTool(
+    initial.candidate,
+    initial.error,
+    initial.state.warning,
+    resolveThresholdMs(initial.state.thresholdMs),
+  );
   initialized = true;
 
   pi.registerTool({

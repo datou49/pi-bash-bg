@@ -6,7 +6,20 @@ import {
 } from "./registry.ts";
 import type { BackendExecutor } from "./operations.ts";
 
-export const DEFAULT_THRESHOLD_MS = 5000;
+/**
+ * How long a bash call waits in the foreground before it converts to a
+ * background task.
+ *
+ * 30s rather than 5s: a command that needed only a few more seconds used to
+ * cost the agent an extra model round trip (the `background task created`
+ * receipt, then a `bg_join` to collect the result). Waiting inline is free in
+ * that case — the model is blocked on the same command either way — so only
+ * genuinely long work (dev servers, big builds) should pay for the detach.
+ *
+ * Override per session with PI_BASH_BG_THRESHOLD_MS, or persistently with
+ * `/bash-bg <seconds>`.
+ */
+export const DEFAULT_THRESHOLD_MS = 30_000;
 /** How often streamed output is pushed to the tool UI. */
 const UPDATE_THROTTLE_MS = 100;
 /** Size of the rolling output window pushed to the tool UI. */

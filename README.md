@@ -4,7 +4,7 @@
 
 *长命令转后台，工具循环不再被前台等待占住。*
 
-<img src="https://img.shields.io/badge/version-0.2.0-EB0404?labelColor=181818" alt="Version: 0.2.0">
+<img src="https://img.shields.io/badge/version-0.3.0-EB0404?labelColor=181818" alt="Version: 0.3.0">
 <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-181818" alt="platform: Windows | Linux">
 <img src="https://img.shields.io/badge/license-MIT-FDFDFD?labelColor=181818" alt="License: MIT">
 
@@ -25,13 +25,15 @@
 > [!IMPORTANT]
 > 两个平台共用同一套后台语义，后端模型不同：Windows 默认 `auto` 自动解析 PowerShell / Git Bash，需要时用 `/bash-select` 覆盖；Linux 固定使用系统 Bash，不注册 `/bash-select`。
 
-内置 `bash` 没有默认超时，长命令会一直占住当前工具调用；传 `timeout` 也只是在超时后杀掉命令。本扩展把等待预算和进程生命周期分开：前台等约 5s（`timeout` 可调），超时即转后台并返回 `background task created` + `taskId`，命令继续运行。
+内置 `bash` 没有默认超时，长命令会一直占住当前工具调用；传 `timeout` 也只是在超时后杀掉命令。本扩展把等待预算和进程生命周期分开：前台等约 30s（`timeout` 可调，`/bash-bg` 可改），超时即转后台并返回 `background task created` + `taskId`，命令继续运行。
+
+为什么不是 5s：只差几秒就结束的命令，5s 转后台会让 Agent 多跑一轮模型请求（先拿到 `background task created`，再 `bg_join` 收结果）。等待本身是免费的 —— 模型反正卡在同一条命令上 —— 所以只有真正的长任务（dev server、大构建）才值得付转后台的代价。
 
 ## 核心思路
 
 | 情况 | 内置 `bash` | 本扩展 |
 | --- | --- | --- |
-| 不传 `timeout` 的长命令 | 等到命令结束 | 约 5s 后转后台，返回 `taskId` |
+| 不传 `timeout` 的长命令 | 等到命令结束 | 约 30s 后转后台，返回 `taskId` |
 | 传了 `timeout` 且超时 | 杀掉命令并报错，命令不会继续 | 不杀，转后台，后续用 `bg_logs` 取回 |
 
 超过等待阈值只切换为后台任务，不把命令当作失败，也不重新执行。
@@ -44,7 +46,7 @@
 
 ## 当前功能
 
-- 覆盖内置 `bash`：短命令同步返回，长命令自动转后台。
+- 覆盖内置 `bash`：短命令同步返回，长命令自动转后台。前台等待默认 30s，`/bash-bg` 可改（`5s` ~ `24h`）。
 - 后台任务完成时自动唤起新一轮对话（`bash-bg-wake`），不必轮询等结果；同批多个任务合并成一条消息。
 - 运行中的后台 shell 在页脚状态（`⚙ 2 shells`）与编辑器下方的小组件里实时可见，带 taskId、已跑秒数和命令摘要。
 - 前台等待时按 `f8` 可随时把命令扔到后台，当前对话继续；bash 命令行下会提示这个按键。
@@ -72,13 +74,17 @@ Linux 无需选择步骤，重新打开 Pi 后 `bash` 工具即通过系统 Bash
 
 ### 2. 运行并观察
 
-让 Agent 使用 `bash` 工具运行下面的命令：
+让 Agent 使用 `bash` 工具运行下面的命令。先把前台等待临时调成 5s，省得等满 30s：
+
+```text
+/bash-bg 5
+```
 
 ```bash
 node -e 'setTimeout(() => console.log(1), 7000)'
 ```
 
-默认约 5 秒后应返回 `taskId`。随后让 Agent 使用 `bg_join`，显式给出等待预算，再用 `bg_logs` 读取输出。这里的 `bg_*` 是 Pi 工具，不是 Shell 可执行文件。
+超过前台等待后应返回 `taskId`。随后让 Agent 使用 `bg_join`，显式给出等待预算，再用 `bg_logs` 读取输出。这里的 `bg_*` 是 Pi 工具，不是 Shell 可执行文件。用完记得 `/bash-bg default` 复原。
 
 ## Shell 后端
 
@@ -89,7 +95,7 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 - 只有一种后端：系统 Bash。发现顺序为 `PATH` 中的 `bash`，其次是 `/bin/bash`、`/usr/bin/bash`、`/usr/local/bin/bash`、`/opt/homebrew/bin/bash`、`/run/current-system/sw/bin/bash`。
 - 用 `bash --version` 探测；探测失败或不是 Bash 的候选会被跳过。
 - 不接受相对路径；`cmd.exe` 相关规则不适用。
-- 后端选择、状态文件与 `/bash-select` 在 Linux 上都不参与：即使存在 Windows 时期写下的 `pi-bash-bg.json`，也会被忽略并使用 `auto`。
+- 后端选择与 `/bash-select` 在 Linux 上不参与：即使存在 Windows 时期写下的 `pi-bash-bg.json`，其中的后端也会被忽略并使用 `auto`；`/bash-bg` 的等待时长与平台无关，在 Linux 上照常生效。
 - 前台取消与 `bg_kill` 通过杀掉子进程所属进程组（`detached` + 进程组信号）清理整棵任务树。
 
 ### Windows
@@ -138,7 +144,7 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 
 入口（创建后台任务）：
 
-- `bash {command, timeout?, background?}`（覆盖内置）：`background: true` 直接建任务；否则前台等到 `timeout ?? 5s`（秒，上限 86400），超时转后台返回 `background task created`，短命令保持原样同步返回。非零退出码（前台）仍抛错，与内置一致。
+- `bash {command, timeout?, background?}`（覆盖内置）：`background: true` 直接建任务；否则前台等到 `timeout ?? 配置值`（默认 30s，秒，上限 86400），超时转后台返回 `background task created`，短命令保持原样同步返回。非零退出码（前台）仍抛错，与内置一致。
 - `bg_run {command, name?}`：显式建后台任务，立即返回 `taskId`，不受前台阈值影响。
 
 组织（查询/收尾）：`bg_status {taskId?}`、`bg_logs {taskId, maxBytes?}`、`bg_kill {taskId}`、`bg_join {taskId, timeoutSeconds}`。`bg_join` 的等待上限是强制的：`timeoutSeconds` 必填，服务端钳制在 1~3600 秒；等待超时返回 `still running`，不会杀任务。
@@ -167,7 +173,7 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 
 行为约定：
 
-- 只对“转后台时仍在运行”的任务挂回调；5 秒内就跑完的命令照旧同步返回，不会多一条消息。
+- 只对“转后台时仍在运行”的任务挂回调；在前台等待内就跑完的命令照旧同步返回，不会多一条消息。
 - **一批任务合并成一条消息。** 任务 settle 后先进队列，等注册表里没有其他 running 任务了才一次性发出（同批多任务 = 一次打断，而不是 N 次），每条带状态汇总 + 各自日志末尾。会话空闲时立刻发出；仍在跑一轮对话时以 `followUp` 排队，`agent_settled` 后立即冲刷。
 - 长命任务不会扣住已完成的兄弟：等待上限由 `PI_BASH_BG_WAKE_BATCH_MS` 控制（默认 15s），超过就把手上已有的结果先发出去。
 - 已经拿到终态结果的任务不再唤起：`bg_join` 等到了终态、或 `bg_logs` / `bg_status {taskId}` 看到 `done`/`failed`/`killed` 之后，回调自动作废。`bg_join` 返回 `still running`（等待超时）不算看到结果，后续完成时仍会唤起。注意 `bg_status` 的**列表形式**（不传 `taskId`）只报状态、不带日志，不会取消唤起。
@@ -176,17 +182,28 @@ node -e 'setTimeout(() => console.log(1), 7000)'
 
 ## 配置
 
-- `PI_BASH_BG_THRESHOLD_MS`：`bash` 的前台等待毫秒数（默认 5000），不影响 `bg_run`。
+前台等待时长（`bash` 工具转后台前的等待）：
+
+```text
+/bash-bg            # 交互选择 5s / 15s / 30s / 60s / 120s / 300s / default
+/bash-bg 60         # 60 秒
+/bash-bg 1500ms     # 显式毫秒
+/bash-bg default    # 回到内置默认（30s）
+```
+
+选择立即生效（重新注册 `bash` 工具，描述与 `promptGuidelines` 同步更新），并写入扩展状态文件，重启后仍然有效。取值范围 1s~24h。
+
+- `PI_BASH_BG_THRESHOLD_MS`：`bash` 的前台等待毫秒数，优先级高于 `/bash-bg` 的持久值（适合单次会话或脚本）。不影响 `bg_run`。
 - `PI_BASH_BG_WAKE=0`：关闭完成回调（默认开启）。
 - `PI_BASH_BG_WAKE_BATCH_MS`：合并唤起的最长等待（默认 15000）。
 - 界面状态无法关闭：有任务在跑就显示，全部结束后自动清空。
-- `PI_CODING_AGENT_DIR`：Pi agent 状态目录；Windows 的扩展状态文件位于该目录下的 `pi-bash-bg.json`（Linux 不读取）。
+- `PI_CODING_AGENT_DIR`：Pi agent 状态目录；扩展状态文件位于该目录下的 `pi-bash-bg.json`（后端选择与 `/bash-bg` 的等待时长都在里面，前者在 Linux 上被忽略）。
 
 ## 项目结构
 
 ```text
 pi-bash-bg/
-├── index.ts          # 工具与 /bash-select 注册（命令仅 Windows）
+├── index.ts          # 工具与 /bash-select、/bash-bg 注册（/bash-select 仅 Windows）
 ├── src/
 │   ├── backends.ts   # 平台感知的后端发现与选择
 │   ├── exec.ts       # 前台等待 / 后台转换

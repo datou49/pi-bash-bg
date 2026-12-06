@@ -312,3 +312,88 @@ test(
     });
   },
 );
+
+test("bash-bg persists the foreground wait and updates the bash tool", async () => {
+  const previous = process.env.PI_BASH_BG_THRESHOLD_MS;
+  delete process.env.PI_BASH_BG_THRESHOLD_MS;
+  try {
+    await withExtension(async ({ pi, state }) => {
+      assert.match(pi.tools.get("bash").description, /~30s/);
+      const notifications: string[] = [];
+      const ctx: any = {
+        ui: { notify: (message: string) => notifications.push(message) },
+      };
+      await pi.commands.get("bash-bg").handler("45", ctx);
+      assert.equal(state.read().thresholdMs, 45_000);
+      assert.match(pi.tools.get("bash").description, /~45s/);
+      assert.match(pi.tools.get("bash").promptSnippet, /~45s/);
+      assert.ok(
+        pi.tools
+          .get("bash")
+          .promptGuidelines.some((line: string) => /~45s/.test(line)),
+      );
+      assert.match(notifications.at(-1) ?? "", /~45s/);
+    });
+  } finally {
+    if (previous === undefined) delete process.env.PI_BASH_BG_THRESHOLD_MS;
+    else process.env.PI_BASH_BG_THRESHOLD_MS = previous;
+  }
+});
+
+test("bash-bg accepts units and rejects out-of-range values", async () => {
+  await withExtension(async ({ pi, state }) => {
+    const notifications: string[] = [];
+    const ctx: any = {
+      ui: { notify: (message: string) => notifications.push(message) },
+    };
+    const command = pi.commands.get("bash-bg");
+    await command.handler("1500ms", ctx);
+    assert.equal(state.read().thresholdMs, 1_500);
+    await command.handler("soon", ctx);
+    assert.equal(state.read().thresholdMs, 1_500);
+    assert.ok(notifications.some((message) => /not changed/i.test(message)));
+    await command.handler("90000", ctx);
+    assert.equal(state.read().thresholdMs, 1_500);
+    await command.handler("default", ctx);
+    assert.equal(state.read().thresholdMs, undefined);
+    assert.match(pi.tools.get("bash").description, /~30s/);
+  });
+});
+
+test("a configured foreground wait is what the bash tool actually applies", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bash-bg-threshold-"));
+  try {
+    const pi = fakePi();
+    const state = createBackendStateStore({
+      statePath: join(dir, "pi-bash-bg.json"),
+    });
+    // One Bash-style candidate keeps the command portable: it runs through
+    // node -e on either host platform, unlike the PowerShell default above.
+    createExtension(pi as any, {
+      stateStore: state,
+      discoverBackends: () => [candidate("gitbash", "bash")],
+      outputDir: dir,
+    });
+    const ctx: any = { cwd: dir, ui: { notify: () => undefined } };
+    await pi.commands.get("bash-bg").handler("1000ms", ctx);
+    assert.equal(state.read().thresholdMs, 1_000);
+    const result = await pi.tools.get("bash").execute(
+      "threshold-test",
+      { command: "setTimeout(() => process.stdout.write('late'), 1600)" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.match(result.content[0].text, /background task created/);
+    assert.ok(result.details?.taskId);
+    await pi.tools.get("bg_kill").execute(
+      "threshold-kill",
+      { taskId: result.details.taskId },
+      undefined,
+      undefined,
+      ctx,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

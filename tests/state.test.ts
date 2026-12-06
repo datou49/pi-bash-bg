@@ -115,3 +115,38 @@ test("cmd state is rejected instead of becoming a selectable backend", async () 
     assert.match(result.warning ?? "", /cmd\.exe/i);
   });
 });
+
+test("foreground wait override persists and reloads", async () => {
+  await withStateStore(async (store, path) => {
+    assert.equal(store.read().thresholdMs, undefined);
+    store.writeThreshold(60_000);
+    assert.equal(store.read().thresholdMs, 60_000);
+    const raw = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+    assert.equal(raw.thresholdMs, 60_000);
+    store.writeThreshold(undefined);
+    assert.equal(store.read().thresholdMs, undefined);
+  });
+});
+
+test("a backend change keeps the stored foreground wait", async () => {
+  await withStateStore(async (store) => {
+    store.writeThreshold(15_000);
+    store.write({ backend: "gitbash" });
+    const result = store.read();
+    assert.equal(result.selection.backend, "gitbash");
+    assert.equal(result.thresholdMs, 15_000);
+  });
+});
+
+test("an out-of-range stored wait is ignored instead of invalidating the state", async () => {
+  await withStateStore(async (store, path) => {
+    await writeFile(
+      path,
+      JSON.stringify({ version: 1, backend: "gitbash", thresholdMs: 10 }),
+    );
+    const result = store.read();
+    assert.equal(result.selection.backend, "gitbash");
+    assert.equal(result.warning, undefined);
+    assert.equal(result.thresholdMs, undefined);
+  });
+});
